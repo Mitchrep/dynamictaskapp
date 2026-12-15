@@ -1,0 +1,435 @@
+<!doctype html>
+<html lang="en-AU">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dynamic Tasks · Strength × ACL</title>
+<style>
+  body { margin: 0; background: #eff1ec; }
+  .dta { color-scheme: light; --ink: #182823; --quiet: #53655e; --paper: #f6f7f3; --line: #dce3da; --dark: #142822; --accent: #e1fa92; --accent-ink: #253214; font: 15px/1.45 "Segoe UI", Inter, system-ui, sans-serif; background: var(--paper); color: var(--ink); max-width: 1380px; margin: 0 auto; }
+  .dta *, .dta *::before, .dta *::after { box-sizing: border-box; }
+  .dta [hidden] { display: none !important; }
+  .dta h1, .dta h2, .dta h3, .dta p { margin: 0; }
+  .dta button, .dta input { font: inherit; }
+  .dta button { cursor: pointer; }
+  .dta button:disabled { cursor: default; opacity: .48; }
+  .dta :focus-visible { outline: 3px solid #5e8d26; outline-offset: 3px; }
+  .dta .top { min-height: 66px; padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; background: var(--dark); color: #fff; }
+  .dta .brand { display: flex; align-items: center; gap: 11px; }
+  .dta .brand-mark { width: 32px; height: 32px; border-radius: 8px; display: grid; place-items: center; background: var(--accent); color: var(--accent-ink); font-size: 24px; font-weight: 600; line-height: 1; }
+  .dta .brand small { color: #b8c8bf; display: block; font-size: 11px; }
+  .dta .top-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .dta .status-pill { font-weight: 600; padding: 6px 10px; color: #e2f3e9; font-size: 12px; background: #283e34; border-radius: 30px; }
+  .dta .status-pill[data-running="true"] { color: #551d18; background: #ffddd7; }
+  .dta .top-actions button { color: #fff; background: transparent; border: 1px solid #657970; border-radius: 7px; padding: 6px 10px; font-size: 13px; }
+  .dta .layout { display: grid; grid-template-columns: minmax(225px, .72fr) minmax(0, 2fr); }
+  .dta aside { padding: 23px 15px 20px; border-right: 1px solid var(--line); background: #edf0e9; }
+  .dta aside header { padding: 0 6px 13px; }
+  .dta aside h2 { font-size: 16px; letter-spacing: -.015em; }
+  .dta .muted { color: var(--quiet); font-size: 13px; }
+  .dta .tasks { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
+  .dta .task { display: grid; grid-template-columns: 26px 1fr; align-items: center; gap: 7px; width: 100%; text-align: left; color: var(--ink); background: transparent; border: 1px solid transparent; border-radius: 9px; padding: 9px 8px; min-height: 56px; }
+  .dta .task:hover:enabled { background: #e2e9dc; }
+  .dta .task[aria-current="true"] { background: #dce9d4; border-color: #abc0a3; }
+  .dta .order { color: var(--quiet); font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; }
+  .dta .task strong { display: block; font-size: 13px; line-height: 1.25; }
+  .dta .task small { color: var(--quiet); font-size: 11px; }
+  .dta .progress { border-top: 1px solid #d6ded3; padding: 14px 6px 0; margin-top: 17px; }
+  .dta progress { display: block; width: 100%; height: 7px; margin-top: 7px; appearance: none; border: none; background: #d7dfd4; border-radius: 99px; overflow: hidden; accent-color: #60804f; }
+  .dta progress::-webkit-progress-bar { background: #d7dfd4; }
+  .dta progress::-webkit-progress-value { background: #60804f; }
+  .dta main { min-width: 0; padding: clamp(16px, 3vw, 31px); }
+  .dta .session-label { color: var(--quiet); font-size: 12px; font-weight: 600; letter-spacing: .035em; }
+  .dta h1 { font-size: clamp(26px, 4vw, 43px); line-height: 1.08; letter-spacing: -.048em; margin: 4px 0 9px; font-weight: 690; }
+  .dta .trial-id { font: 12px/1.6 Consolas, ui-monospace, monospace; color: #385548; background: #e8eee4; border-radius: 5px; padding: 4px 7px; overflow-wrap: anywhere; }
+  .dta .reps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 17px; }
+  .dta .rep { border-radius: 7px; background: #fff; border: 1px solid var(--line); text-align: left; padding: 8px 8px; color: var(--ink); }
+  .dta .rep[aria-pressed="true"] { border-color: #607c56; background: #e7efe2; box-shadow: inset 0 -2px #607c56; }
+  .dta .rep strong { display: block; font-weight: 650; font-size: 15px; font-variant-numeric: tabular-nums; }
+  .dta .rep small { display: block; color: var(--quiet); font-size: 11px; min-height: 16px; overflow-wrap: anywhere; }
+  .dta .feedback { padding: clamp(13px, 2vw, 20px); margin-top: 15px; background: var(--dark); color: #f3faf4; border-radius: 12px; }
+  .dta .feedback header { display: flex; align-items: start; justify-content: space-between; gap: 5px 12px; flex-wrap: wrap; }
+  .dta .feedback h2 { font-size: 14px; font-weight: 650; }
+  .dta .feedback .muted { color: #b8cfc2; font-size: 12px; }
+  .dta .metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+  .dta .metric { padding: 10px 12px; border-radius: 8px; min-width: 0; min-height: 108px; background: #263c32; }
+  .dta .metric:first-child { color: var(--accent-ink); background: var(--accent); }
+  .dta .metric h3 { font-size: clamp(11px, 1.65vw, 14px); font-weight: 650; }
+  .dta .measure { font-weight: 650; font-variant-numeric: tabular-nums; display: flex; gap: 2px 5px; align-items: baseline; flex-wrap: wrap; }
+  .dta .measure b { font-size: clamp(24px, 6vw, 66px); line-height: 1.12; font-weight: 660; letter-spacing: -.045em; white-space: nowrap; }
+  .dta .measure span { font-size: clamp(11px, 2vw, 17px); white-space: nowrap; }
+  .dta .delta { font-size: 11px; margin-top: 2px; }
+  .dta .feedback-note { font-size: 13px; color: #d3e3d9; margin-top: 10px; }
+  .dta .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 15px; }
+  .dta .control { border: 1px solid #cbd6cb; background: #fff; color: var(--ink); border-radius: 8px; min-height: 40px; padding: 8px 12px; font-weight: 650; }
+  .dta .control.primary { color: #fff; background: #325843; border-color: #325843; }
+  .dta .control.stop { color: #fff; background: #a33930; border-color: #a33930; }
+  .dta .next { margin-left: auto; }
+  .dta .message { min-height: 20px; margin-top: 8px; }
+  .dta .message.error { color: #9b3027; }
+  .dta dialog { background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 13px; width: min(660px, calc(100% - 24px)); padding: 20px; max-height: 88vh; }
+  .dta dialog::backdrop { background: #172a22b0; }
+  .dta dialog h2 { margin-bottom: 6px; font-size: 22px; }
+  .dta .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+  .dta label { font-size: 12px; font-weight: 600; display: grid; gap: 3px; }
+  .dta input { width: 100%; padding: 7px; color: var(--ink); background: #fff; border: 1px solid #b4c2b8; border-radius: 5px; }
+  .dta .full { grid-column: 1 / -1; }
+  @media (max-width: 660px) {
+    .dta .top { padding: 10px 13px; }
+    .dta .layout { display: flex; flex-direction: column-reverse; }
+    .dta aside { padding: 15px; border-right: 0; border-top: 1px solid var(--line); }
+    .dta .tasks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dta .task { grid-template-columns: 20px 1fr; }
+    .dta .next { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="dta" id="strength-acl-console">
+  <header class="top">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">×</span>
+      <div><strong>Dynamic Tasks</strong><small>Strength × ACL</small></div>
+    </div>
+    <div class="top-actions">
+      <span class="status-pill" id="capture-status">Simulation</span>
+      <button id="settings-button" hidden>Nexus setup</button>
+      <button id="new-session">New session</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside>
+      <header><h2>Task order</h2><p class="muted">Randomised for this session</p></header>
+      <ol class="tasks" id="tasks" aria-label="Randomised task order"></ol>
+      <div class="progress">
+        <p id="progress-text" class="muted"></p>
+        <progress id="progress-bar" aria-label="Session reps recorded" max="20" value="0"></progress>
+      </div>
+    </aside>
+    <main>
+      <p class="session-label" id="task-position"></p>
+      <h1 id="task-title"></h1>
+      <code class="trial-id" id="trial-id"></code>
+      <div class="reps" id="reps" role="group" aria-label="Repetitions"></div>
+      <section class="feedback" aria-labelledby="feedback-title" aria-live="polite">
+        <header><h2 id="feedback-title">Rep feedback</h2><p class="muted" id="feedback-rep"></p></header>
+        <div class="metrics" id="metrics"></div>
+        <p class="feedback-note" id="feedback-note"></p>
+      </section>
+      <div class="controls">
+        <button class="control primary" id="start">Start trial</button>
+        <button class="control" id="stop" disabled>Stop trial</button>
+        <button class="control next" id="next">Next condition →</button>
+      </div>
+      <p class="message muted" id="message" role="status"></p>
+    </main>
+  </div>
+  <dialog id="session-confirm">
+    <form method="dialog">
+      <h2>Start a new session?</h2>
+      <p class="muted">This clears this screen’s rep results and randomises the task order. Nexus files stay in their session folder.</p>
+      <div class="controls"><button class="control" value="cancel" autofocus>Cancel</button><button class="control primary" value="new">New session</button></div>
+    </form>
+  </dialog>
+  <!-- LIVE SETUP START -->
+  <dialog id="settings-dialog">
+    <form method="dialog" id="settings-form">
+      <h2>Nexus setup</h2>
+      <p class="muted">In Nexus, open the participant session and set network capture to Receive. Click Arm and enable Lock.</p>
+      <div class="form-grid">
+        <label class="full">Active Nexus session folder<input name="folder" required placeholder="D:\ViconData\P01\Session"></label>
+        <label>UDP address<input name="address" required></label>
+        <label>UDP port<input name="port" type="number" min="1" max="65535" required></label>
+        <label class="full">DataStream host and port<input name="host" required></label>
+        <label>Drop jump plate ID<input name="dropPlate" type="number" min="1" required></label>
+        <label>Jump-cut plate ID<input name="cutPlate" type="number" min="1" required></label>
+        <label>Hop takeoff plate ID<input name="hopPlate" type="number" min="1" required></label>
+        <label>Hop landing plate ID<input name="hopLanding" type="number" min="1" placeholder="Same as takeoff"></label>
+        <label>Hop heading (° from global +X)<input name="hopHeading" type="number" step="any" required></label>
+        <label>Cut heading (° from global +X)<input name="cutHeading" type="number" step="any" required></label>
+        <label>Contact threshold (N)<input name="threshold" type="number" min="5" max="100" step="any" required></label>
+        <label>Body mass (kg)<input name="mass" type="number" min="15" max="300" step="any" placeholder="Estimate from quiet standing"></label>
+      </div>
+      <div class="controls"><button type="button" class="control" id="close-settings">Cancel</button><button class="control primary" value="save">Save setup</button></div>
+    </form>
+  </dialog>
+  <!-- LIVE SETUP END -->
+</div>
+<script>
+(() => {
+  "use strict";
+  const root = document.getElementById("strength-acl-console");
+  const $ = id => root.querySelector("#" + id);
+  const tasks = {
+    sldj: { title: "Single-leg drop vertical jump", note: "Rebound and land on the selected plate.",
+      metrics: [["height", "Jump height", "cm", 1], ["flight", "Flight time", "ms", 0]] },
+    fwdhop: { title: "Maximal forwards hop", note: "Hold still on the takeoff plate for at least 0.4 s, then hop and land on the selected plate.",
+      metrics: [["distance", "Estimated hop distance", "cm", 1], ["flight", "Flight time", "ms", 0]] },
+    jumpcut90: { title: "Jump to cut 90°", note: "Cue: fast and hard off the plate.",
+      metrics: [["impulse", "Lateral impulse", "N·s", 1], ["gct", "Ground contact time", "ms", 0]] },
+    anticipatedCODR: { title: "Anticipated right cut", note: "Capture only.", metrics: [] },
+    unanticipatedCODR: { title: "Unanticipated cut", note: "Capture only.", metrics: [] }
+  };
+  const pad = number => String(number).padStart(2, "0");
+  const trialId = (task, rep) => task + "_" + pad(rep);
+  const reps = [1, 2, 3, 4];
+  const demoSamples = {
+    sldj: [459, 475, 468, 481].map(flight => ({flight, height: 100 * 9.80665 * (flight / 1000) ** 2 / 8})),
+    fwdhop: [{distance: 156.2, flight: 465}, {distance: 160.5, flight: 481},
+             {distance: 158.8, flight: 477}, {distance: 161.1, flight: 484}],
+    jumpcut90: [{impulse: 46.8, gct: 231}, {impulse: 49.6, gct: 218},
+                {impulse: 48.2, gct: 223}, {impulse: 50.1, gct: 216}]
+  };
+  /* LIVE API START */
+  const live = location.protocol === "http:" && ["127.0.0.1", "localhost"].includes(location.hostname) && !location.search.includes("demo");
+  async function api(route, data) {
+    const options = data === undefined ? {} : {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)
+    };
+    const response = await fetch("/api/" + route, options);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    return result;
+  }
+  /* LIVE API END */
+  const mode = live ? "nexus" : "sim";
+  function read(key, fallback) {
+    try { return JSON.parse(localStorage.getItem("dynamic-tasks:" + key)) ?? fallback; }
+    catch { return fallback; }
+  }
+  function write(key, data) {
+    try { localStorage.setItem("dynamic-tasks:" + key, JSON.stringify(data)); }
+    catch { /* The in-chat sandbox can disable browser storage. */ }
+  }
+  function newSession() {
+    const order = Object.keys(tasks);
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    return {order, task: order[0], rep: 1, results: {}, last: {}, lastId: null, ignored: null};
+  }
+  let state = read(mode, null) || newSession();
+  let config = read("config", {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
+    dropPlate: 1, hopPlate: 1, hopLanding: "", cutPlate: 1, hopHeading: 0, cutHeading: 90, threshold: 20, mass: ""});
+  let active = null;
+  let busy = live;
+  let connected = !live;
+  function persist() { write(mode, state); }
+  function message(text, error = false) {
+    $("message").textContent = text;
+    $("message").classList.toggle("error", error);
+  }
+  function firstOpen(task) {
+    return reps.find(rep => !state.results[trialId(task, rep)]?.saved) || 4;
+  }
+  function selectTask(task) {
+    state.task = task;
+    state.rep = firstOpen(task);
+    persist();
+    message("");
+    render();
+  }
+  function render() {
+    const [key, rep] = [state.task, state.rep];
+    const task = tasks[key];
+    const trial = trialId(key, rep);
+    const locked = busy || Boolean(active);
+    const done = Object.values(state.results).filter(result => result.saved).length;
+    $("capture-status").textContent = live
+      ? (active ? "Start sent to Nexus" : connected ? "Nexus mode" : "Local bridge unavailable")
+      : (active ? "Simulating capture" : "Simulation");
+    $("capture-status").dataset.running = String(Boolean(active));
+    $("settings-button").hidden = !live;
+    $("settings-button").disabled = locked;
+    $("new-session").disabled = locked;
+    $("task-position").textContent = "Task " + (state.order.indexOf(key) + 1) + " of " + state.order.length;
+    $("task-title").textContent = task.title;
+    $("trial-id").textContent = trial;
+    $("tasks").innerHTML = state.order.map((id, index) => {
+      const count = reps.filter(n => state.results[trialId(id, n)]?.saved).length;
+      return '<li><button class="task" data-task="' + id + '" aria-current="' + (id === key) + '"' +
+        (locked ? ' disabled' : '') + '><span class="order">' + pad(index + 1) +
+        '</span><span><strong>' + tasks[id].title + '</strong><small>' + count +
+        ' / 4 recorded</small></span></button></li>';
+    }).join("");
+    $("reps").innerHTML = reps.map(n => {
+      const result = state.results[trialId(key, n)];
+      const label = result?.saved ? "Recorded" : result ? "Verify in Nexus" : "";
+      const status = [n === 1 ? "Calibration" : "", label].filter(Boolean).join(" · ");
+      return '<button class="rep" data-rep="' + n + '" aria-pressed="' + (n === rep) + '"' +
+        (locked ? ' disabled' : '') + '><strong>' + pad(n) + '</strong><small>' + status + '</small></button>';
+    }).join("");
+    $("progress-text").textContent = done + " of 20 reps recorded";
+    $("progress-bar").value = done;
+    $("start").disabled = locked || !connected || Boolean(state.results[trial]?.saved);
+    $("stop").disabled = busy || !active;
+    $("stop").classList.toggle("stop", Boolean(active));
+    $("next").disabled = locked;
+
+    const selected = state.results[trial] ? trial : state.last[key];
+    const result = state.results[selected];
+    const previous = result && state.results[result.previous];
+    $("feedback-rep").textContent = selected ? selected + (result?.hz ? " · " + result.hz.toFixed(0) + " Hz" : "") : "";
+    $("metrics").hidden = !task.metrics.length;
+    $("metrics").innerHTML = task.metrics.map(([metric, title, unit, digits]) => {
+      const value = result?.values?.[metric];
+      const prior = previous?.values?.[metric];
+      const difference = Number.isFinite(prior) && Number.isFinite(value) ? value - prior : null;
+      const delta = task === tasks.jumpcut90 && difference !== null
+        ? (difference > 0 ? "+" : "") + difference.toFixed(digits) + " " + unit + " vs previous rep" : "";
+      return '<article class="metric"><h3>' + title + '</h3><div class="measure"><b>' +
+        (Number.isFinite(value) ? value.toFixed(digits) : "—") + '</b><span>' + unit +
+        '</span></div><p class="delta">' + delta + '</p></article>';
+    }).join("");
+    $("feedback-note").textContent = result?.warning || task.note;
+  }
+  function record(result, advance = true) {
+    if (!result || result.id === state.ignored || state.results[result.trial]?.id === result.id) return;
+    const [task, rep] = result.trial.split("_");
+    const last = state.last[task];
+    const previous = last === result.trial ? state.results[last]?.previous : last;
+    state.results[result.trial] = {...result, previous};
+    state.last[task] = result.trial;
+    state.lastId = result.id;
+    if (advance) {
+      state.task = task;
+      state.rep = result.saved ? firstOpen(task) : Number(rep);
+    }
+    persist();
+  }
+  async function sync() {
+    if (!live) return;
+    try {
+      const status = await api("status");
+      connected = true;
+      record(status.last, false);
+      active = status.active;
+      if (active) {
+        const [task, rep] = active.split("_");
+        state.task = task;
+        state.rep = Number(rep);
+        message("An active trigger was recovered. Check Nexus and use Stop trial.");
+      }
+    } catch (error) {
+      connected = false;
+      message("Open the app using the local Nexus launcher.", true);
+    }
+  }
+  async function start() {
+    if (busy || active) return;
+    if (live && !config.folder) {
+      openSettings();
+      return;
+    }
+    const [task, rep] = [state.task, state.rep];
+    busy = true;
+    render();
+    try {
+      if (live) {
+        const result = await api("start", {task, rep, config});
+        active = result.trial;
+        message("Start sent. Confirm Nexus is recording" + (result.hz ? " · force feed " + result.hz.toFixed(0) + " Hz." : "."));
+      } else {
+        active = trialId(task, rep);
+        message("Simulated trial running. Stop to see the rep result.");
+      }
+    } catch (error) {
+      await sync();
+      message(error.message, true);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+  async function stop() {
+    if (busy || !active) return;
+    busy = true;
+    render();
+    message(live ? "Sending Stop and checking the Nexus session folder…" : "Ending the simulation…");
+    const [task, rep] = [state.task, state.rep];
+    try {
+      const result = live ? await api("stop", {}) : {
+        trial: active, id: String(Date.now()), values: demoSamples[task]?.[rep - 1] || {}, saved: true, warning: ""
+      };
+      record(result);
+      active = null;
+      const detail = result?.saved ? (live ? "Capture file found in Nexus" : "Simulated rep recorded") : "Stop sent. Verify this rep in Nexus";
+      message(detail + " · " + (result?.trial || trialId(task, rep)), !result?.saved);
+    } catch (error) {
+      await sync();
+      message(error.message, true);
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+  /* LIVE FORM START */
+  function openSettings() {
+    for (const [key, value] of Object.entries(config)) {
+      const input = $("settings-form").elements.namedItem(key);
+      if (input) input.value = value;
+    }
+    $("settings-dialog").showModal();
+  }
+  $("settings-button").addEventListener("click", openSettings);
+  $("close-settings").addEventListener("click", () => $("settings-dialog").close());
+  $("settings-form").addEventListener("submit", event => {
+    event.preventDefault();
+    config = Object.fromEntries(new FormData(event.currentTarget));
+    config.folder = config.folder.trim();
+    write("config", config);
+    $("settings-dialog").close();
+    message("Setup saved. Confirm Nexus is armed before starting.");
+  });
+  /* LIVE FORM END */
+  $("tasks").addEventListener("click", event => {
+    const button = event.target.closest("[data-task]");
+    if (button && !active && !busy) selectTask(button.dataset.task);
+  });
+  $("reps").addEventListener("click", event => {
+    const button = event.target.closest("[data-rep]");
+    if (button && !active && !busy) {
+      state.rep = Number(button.dataset.rep);
+      persist();
+      render();
+      $("reps").querySelector('[data-rep="' + state.rep + '"]').focus();
+    }
+  });
+  $("next").addEventListener("click", () => {
+    const index = (state.order.indexOf(state.task) + 1) % state.order.length;
+    selectTask(state.order[index]);
+  });
+  $("start").addEventListener("click", start);
+  $("stop").addEventListener("click", stop);
+  $("new-session").addEventListener("click", () => {
+    if (live || Object.keys(state.results).length) {
+      $("session-confirm").returnValue = "cancel";
+      $("session-confirm").showModal();
+    } else reset();
+  });
+  $("session-confirm").addEventListener("close", () => {
+    if ($("session-confirm").returnValue === "new") reset();
+  });
+  function reset() {
+    const ignored = state.lastId || state.ignored;
+    state = newSession();
+    state.ignored = ignored;
+    persist();
+    message(live ? "Select the new participant session folder in Nexus setup." : "");
+    if (live) {
+      config = {...config, folder: "", mass: ""};
+      write("config", config);
+    }
+    render();
+  }
+  persist();
+  render();
+  sync().finally(() => {
+    busy = false;
+    render();
+  });
+})();
+</script>
+</body>
+</html>

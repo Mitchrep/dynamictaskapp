@@ -2,7 +2,7 @@
 
 from itertools import groupby
 from math import ceil, cos, radians, sin
-from statistics import mean
+from statistics import mean, median
 from typing import NamedTuple
 
 G = 9.80665
@@ -122,7 +122,84 @@ def forward_hop(launch, landing, vertical, contacts, hz, settings):
     flight = touchdown - air.start
     net_forces = project([(x - bx, y - by, z) for x, y, z in launch], settings["heading"])
     mass = settings.get("mass") or weight / G
-    velocity = integrate(net_forces, hz, (quiet - 1) / hz, air.start) / mass
+    start = (quiet - 1) / hz
+    velocity = integrate(net_forces, hz, start, air.start) / mass
     if velocity <= 0:
         raise FeedbackError("Forward takeoff velocity is zero or negative. Check the hop heading.")
-    return {"distance": 100 * velocity * flight, "flight": 1000 * flight}
+    land_vertical = vertical if landing is launch else land_vertical
+    return {
+        "distance": 100 * velocity * flight, "flight": 1000 * flight,
+        "uncertainty": hop_uncertainty(
+            net_forces, vertical, land_vertical, hz, start, air.start, touchdown,
+            mass, weight, settings,
+        ),
+    }
+
+
+def event_window(vertical, hz, threshold, allowance, nominal, rising, left, right, padding):
+    """Vary the force threshold around the nominal event, preserving its flight interval."""
+    if threshold <= allowance:
+        return None
+    times = [nominal]
+    if allowance:
+        for level in (threshold - allowance, threshold + allowance):
+            events = [phase.start for phase in phases(vertical, hz, level)
+                      if phase.contact == rising and left < phase.start < right]
+            if not events:
+                return None
+            times.append(min(events, key=lambda event: abs(event - nominal)))
+    return max(left, min(times) - padding), min(right, max(times) + padding)
+
+
+def hop_uncertainty(forward, vertical, land_vertical, hz, start, toe_off, touchdown,
+                    mass, weight, settings):
+    """Propagate per-rep timing and force allowances as a sensitivity range in cm."""
+    inputs = settings.get("uncertainty", {})
+    scale = inputs.get("scale") or 0
+    cross = inputs.get("cross") or 0
+    hardware_rate = inputs.get("native_hz")
+    timing_rate = min(hz, hardware_rate or hz)
+    padding = 0.5 / timing_rate
+    threshold = settings["threshold"]
+    mid = (toe_off + touchdown) / 2
+    end = (len(vertical) - 1) / hz
+    crop = (touchdown - toe_off) / 4
+    unloaded = slice(ceil((toe_off + crop) * hz), int((touchdown - crop) * hz))
+    forward_flight = forward[unloaded]
+    # A constant forward offset cancels in the standing baseline subtraction.
+    forward_noise = 0
+    if forward_flight:
+        centre = median(forward_flight)
+        forward_noise = max(abs(value - centre) for value in forward_flight)
+    adc_x = inputs.get("adc_x")
+    adc_z = inputs.get("adc_z")
+    # The flight traces already contain acquisition noise. Keep the larger allowance.
+    force_margin = max(forward_noise, adc_x or 0)
+    toe_noise = max(max(map(abs, vertical[unloaded]), default=0), adc_z or 0)
+    land_noise = max(max(map(abs, land_vertical[unloaded]), default=0), adc_z or 0)
+    toe_margin = toe_noise + threshold * scale
+    # Apply the takeoff plate's scale allowance to touchdown only on the same plate.
+    land_margin = land_noise + (threshold * scale if land_vertical is vertical else 0)
+    toe_window = event_window(vertical, hz, threshold, toe_margin, toe_off, False, start, mid, padding)
+    land_window = event_window(land_vertical, hz, threshold, land_margin, touchdown, True, mid, end, padding)
+    if toe_window is None or land_window is None:
+        return {"status": "timing_unclear"}
+
+    mass_margin = mass * scale + toe_noise / G if settings.get("mass") is None else 0
+    if mass_margin >= mass:
+        return {"status": "timing_unclear"}
+    # Baseline subtraction also removes the static vertical-to-forward leakage.
+    force_error = [scale * abs(fwd) + cross * abs(up - weight) + force_margin
+                   for fwd, up in zip(forward, vertical)]
+    # Use the same shifted toe-off for the impulse and the time in the air.
+    lower, upper = [], []
+    for takeoff in (*toe_window, toe_off):
+        impulse = integrate(forward, hz, start, takeoff)
+        allowance = integrate(force_error, hz, start, takeoff)
+        lower.append(100 * max(0, impulse - allowance) * (land_window[0] - takeoff) / (mass + mass_margin))
+        upper.append(100 * max(0, impulse + allowance) * (land_window[1] - takeoff) / (mass - mass_margin))
+    force_configured = inputs.get("scale") is not None and inputs.get("cross") is not None
+    acquisition_known = (inputs.get("source") == "digital" or
+                         (adc_x is not None and adc_z is not None))
+    status = "configured" if force_configured and acquisition_known and hardware_rate else "partial"
+    return {"lower": min(lower), "upper": max(upper), "status": status}

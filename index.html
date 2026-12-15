@@ -10,7 +10,7 @@
   .dta *, .dta *::before, .dta *::after { box-sizing: border-box; }
   .dta [hidden] { display: none !important; }
   .dta h1, .dta h2, .dta h3, .dta p { margin: 0; }
-  .dta button, .dta input { font: inherit; }
+  .dta button, .dta input, .dta select { font: inherit; }
   .dta button { cursor: pointer; }
   .dta button:disabled { cursor: default; opacity: .48; }
   .dta :focus-visible { outline: 3px solid #5e8d26; outline-offset: 3px; }
@@ -59,6 +59,7 @@
   .dta .measure b { font-size: clamp(24px, 6vw, 66px); line-height: 1.12; font-weight: 660; letter-spacing: -.045em; white-space: nowrap; }
   .dta .measure span { font-size: clamp(11px, 2vw, 17px); white-space: nowrap; }
   .dta .delta { font-size: 11px; margin-top: 2px; }
+  .dta .hop-change { font-size: 13px; font-weight: 650; margin-top: 5px; }
   .dta .feedback-note { font-size: 13px; color: #d3e3d9; margin-top: 10px; }
   .dta .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 15px; }
   .dta .control { border: 1px solid #cbd6cb; background: #fff; color: var(--ink); border-radius: 8px; min-height: 40px; padding: 8px 12px; font-weight: 650; }
@@ -72,7 +73,10 @@
   .dta dialog h2 { margin-bottom: 6px; font-size: 22px; }
   .dta .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
   .dta label { font-size: 12px; font-weight: 600; display: grid; gap: 3px; }
-  .dta input { width: 100%; padding: 7px; color: var(--ink); background: #fff; border: 1px solid #b4c2b8; border-radius: 5px; }
+  .dta input, .dta select { width: 100%; padding: 7px; color: var(--ink); background: #fff; border: 1px solid #b4c2b8; border-radius: 5px; }
+  .dta details { border-top: 1px solid var(--line); padding-top: 8px; }
+  .dta summary { cursor: pointer; font-weight: 650; }
+  .dta details > p { margin-top: 5px; }
   .dta .full { grid-column: 1 / -1; }
   @media (max-width: 660px) {
     .dta .top { padding: 10px 13px; }
@@ -150,6 +154,27 @@
         <label>Contact threshold (N)<input name="threshold" type="number" min="5" max="100" step="any" required></label>
         <label>Body mass (kg)<input name="mass" type="number" min="15" max="300" step="any" placeholder="Estimate from quiet standing"></label>
       </div>
+      <details>
+        <summary>Forward hop uncertainty</summary>
+        <p class="muted">Leave hardware details unconfirmed until you can check the plate label and acquisition setup. The app still shows a partial range from the recorded trace.</p>
+        <div class="form-grid">
+          <label>Takeoff plate specification<select name="hopForceProfile">
+            <option value="unknown">Unconfirmed</option>
+            <option value="bms600900">AMTI Optima BMS600900 (typical specs)</option>
+            <option value="custom">Enter calibration values</option>
+          </select></label>
+          <label>Force acquisition<select name="hopSource">
+            <option value="unknown">Unconfirmed</option>
+            <option value="analog">Analogue via Vicon Lock Lab</option>
+            <option value="digital">AMTI digital</option>
+          </select></label>
+          <label data-custom-force hidden>Force scale allowance (%)<input name="hopForceAccuracy" type="number" min="0" max="100" step="any"></label>
+          <label data-custom-force hidden>Vertical-to-forward crosstalk (%)<input name="hopCrosstalk" type="number" min="0" max="100" step="any"></label>
+          <label>Effective force rate (Hz)<input name="hopNativeHz" type="number" min="10" max="192000" step="any" placeholder="Use recorded rate if blank"></label>
+          <label data-analogue-force hidden>Forward force sensitivity (N/V)<input name="hopForwardNV" type="number" min="0.001" max="1000000" step="any"></label>
+          <label data-analogue-force hidden>Vertical force sensitivity (N/V)<input name="hopVerticalNV" type="number" min="0.001" max="1000000" step="any"></label>
+        </div>
+      </details>
       <div class="controls"><button type="button" class="control" id="close-settings">Cancel</button><button class="control primary" value="save">Save setup</button></div>
     </form>
   </dialog>
@@ -175,8 +200,10 @@
   const reps = [1, 2, 3, 4];
   const demoSamples = {
     sldj: [459, 475, 468, 481].map(flight => ({flight, height: 100 * 9.80665 * (flight / 1000) ** 2 / 8})),
-    fwdhop: [{distance: 156.2, flight: 465}, {distance: 160.5, flight: 481},
-             {distance: 158.8, flight: 477}, {distance: 161.1, flight: 484}],
+    fwdhop: [{distance: 156.2, flight: 465}, {distance: 166.8, flight: 481},
+             {distance: 168.0, flight: 485}, {distance: 157.5, flight: 465}].map(rep => ({
+      ...rep, uncertainty: {lower: rep.distance - 0.8, upper: rep.distance + 0.8, status: "configured"}
+    })),
     jumpcut90: [{impulse: 46.8, gct: 231}, {impulse: 49.6, gct: 218},
                 {impulse: 48.2, gct: 223}, {impulse: 50.1, gct: 216}]
   };
@@ -210,8 +237,9 @@
     return {order, task: order[0], rep: 1, results: {}, last: {}, lastId: null, ignored: null};
   }
   let state = read(mode, null) || newSession();
-  let config = read("config", {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
-    dropPlate: 1, hopPlate: 1, hopLanding: "", cutPlate: 1, hopHeading: 0, cutHeading: 90, threshold: 20, mass: ""});
+  let config = {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
+    dropPlate: 1, hopPlate: 1, hopLanding: "", cutPlate: 1, hopHeading: 0, cutHeading: 90, threshold: 20, mass: "",
+    hopForceProfile: "unknown", hopSource: "unknown", hopNativeHz: "", ...read("config", {})};
   let active = null;
   let busy = live;
   let connected = !live;
@@ -229,6 +257,43 @@
     persist();
     message("");
     render();
+  }
+  function hasRange(range) {
+    return Number.isFinite(range?.lower) && Number.isFinite(range?.upper);
+  }
+  function renderHopFeedback(result) {
+    const values = result?.values;
+    if (!Number.isFinite(values?.distance)) return;
+    const {uncertainty} = values;
+    const range = document.createElement("p");
+    range.className = "delta";
+    if (hasRange(uncertainty)) {
+      const low = (Math.floor(uncertainty.lower * 10 + 1e-9) / 10).toFixed(1);
+      const high = (Math.ceil(uncertainty.upper * 10 - 1e-9) / 10).toFixed(1);
+      const label = uncertainty.status === "partial" ? "Partial range" : "Estimated range";
+      range.textContent = label + " · " + low + "–" + high + " cm";
+    } else {
+      range.textContent = uncertainty?.status === "timing_unclear"
+        ? "Timing unclear · check the force trace" : "Range available on new reps";
+    }
+    $("metrics").firstElementChild.append(range);
+
+    const previous = result.previousHop;
+    if (!Number.isFinite(previous?.distance)) return;
+    const change = Number((values.distance - previous.distance).toFixed(1));
+    const priorRange = previous.uncertainty;
+    let cue = "Similar";
+    if (uncertainty?.status === "timing_unclear" || priorRange?.status === "timing_unclear") {
+      cue = "Check change";
+    } else if (Math.abs(change) >= 10) {
+      const separation = !hasRange(uncertainty) || !hasRange(priorRange) ? null :
+        change > 0 ? uncertainty.lower - priorRange.upper : priorRange.lower - uncertainty.upper;
+      cue = separation === null || separation <= 0 ? "Check change" : change > 0 ? "Longer" : "Shorter";
+    }
+    const comparison = document.createElement("p");
+    comparison.className = "hop-change";
+    comparison.textContent = cue + " · " + (change > 0 ? "+" : "") + change.toFixed(1) + " cm vs previous";
+    range.before(comparison);
   }
   function render() {
     const [key, rep] = [state.task, state.rep];
@@ -282,6 +347,7 @@
         (Number.isFinite(value) ? value.toFixed(digits) : "—") + '</b><span>' + unit +
         '</span></div><p class="delta">' + delta + '</p></article>';
     }).join("");
+    if (key === "fwdhop") renderHopFeedback(result);
     $("feedback-note").textContent = result?.warning || task.note;
   }
   function record(result, advance = true) {
@@ -289,7 +355,17 @@
     const [task, rep] = result.trial.split("_");
     const last = state.last[task];
     const previous = last === result.trial ? state.results[last]?.previous : last;
-    state.results[result.trial] = {...result, previous};
+    const entry = {...result, previous};
+    if (task === "fwdhop" && result.saved && Number.isFinite(result.values?.distance)) {
+      const previousHop = Object.values(state.results)
+        .filter(item => item.trial !== result.trial && item.saved && item.trial.startsWith("fwdhop_")
+          && Number.isFinite(item.values?.distance))
+        .reverse()
+        .sort((a, b) => (b.recordedAt || 0) - (a.recordedAt || 0))[0];
+      entry.previousHop = previousHop?.values;
+      entry.recordedAt = Date.now();
+    }
+    state.results[result.trial] = entry;
     state.last[task] = result.trial;
     state.lastId = result.id;
     if (advance) {
@@ -365,18 +441,32 @@
     }
   }
   /* LIVE FORM START */
+  function toggleUncertaintyFields() {
+    const form = $("settings-form");
+    for (const [selector, show] of [
+      ["[data-custom-force]", form.elements.namedItem("hopForceProfile").value === "custom"],
+      ["[data-analogue-force]", form.elements.namedItem("hopSource").value === "analog"]
+    ]) {
+      for (const field of form.querySelectorAll(selector)) {
+        field.hidden = !show;
+        field.querySelector("input").disabled = !show;
+      }
+    }
+  }
   function openSettings() {
     for (const [key, value] of Object.entries(config)) {
       const input = $("settings-form").elements.namedItem(key);
       if (input) input.value = value;
     }
+    toggleUncertaintyFields();
     $("settings-dialog").showModal();
   }
+  $("settings-form").addEventListener("change", toggleUncertaintyFields);
   $("settings-button").addEventListener("click", openSettings);
   $("close-settings").addEventListener("click", () => $("settings-dialog").close());
   $("settings-form").addEventListener("submit", event => {
     event.preventDefault();
-    config = Object.fromEntries(new FormData(event.currentTarget));
+    config = {...config, ...Object.fromEntries(new FormData(event.currentTarget))};
     config.folder = config.folder.trim();
     write("config", config);
     $("settings-dialog").close();

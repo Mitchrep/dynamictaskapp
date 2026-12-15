@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+*.x2d
+*.xcp
+*.c3d
+*.enf
+*.trial

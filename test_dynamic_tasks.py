@@ -6,7 +6,7 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 from metrics import FeedbackError, G, feedback
-from nexus_app import NexusSession, send_trigger
+from nexus_app import NexusSession, hop_uncertainty_options, send_trigger
 
 
 class MetricsTests(unittest.TestCase):
@@ -44,6 +44,44 @@ class MetricsTests(unittest.TestCase):
             self.assertAlmostEqual(values["distance"], 80, delta=0.2)
         with self.assertRaisesRegex(FeedbackError, "lands"):
             feedback("fwdhop", {1: launch}, self.hz, self.settings())
+
+    def test_hop_hardware_settings_widen_range_without_moving_estimate(self):
+        vectors = self.trace((0.5, (0, 0, G * 70)), (0.2, (700, 0, 950)),
+                             (0.4, (0, 0, 0)), (0.2, (0, 0, 900)))
+        settings = self.settings()
+        default = feedback("fwdhop", {1: vectors}, self.hz, settings)
+        self.assertEqual(default["uncertainty"]["status"], "partial")
+        settings["uncertainty"] = hop_uncertainty_options({
+            "hopForceProfile": "bms600900", "hopSource": "analog", "hopNativeHz": "1200",
+            "hopForwardNV": "100", "hopVerticalNV": "100",
+        })
+        configured = feedback("fwdhop", {1: vectors}, self.hz, settings)
+        self.assertEqual(configured["uncertainty"]["status"], "configured")
+        self.assertEqual(default["distance"], configured["distance"])
+        self.assertLess(configured["uncertainty"]["lower"], default["uncertainty"]["lower"])
+        self.assertGreater(configured["uncertainty"]["upper"], default["uncertainty"]["upper"])
+        self.assertEqual(settings["uncertainty"]["adc_x"], 1)
+        digital = hop_uncertainty_options({"hopSource": "digital", "hopForwardNV": "100"})
+        self.assertNotIn("adc_x", digital)
+
+    def test_hop_rate_controls_sampling_allowance_on_two_plates(self):
+        launch = self.trace((0.5, (0, 0, G * 70)), (0.2, (700, 0, 950)), (0.6, (0, 0, 0)))
+        landing = self.trace((1.1, (0, 0, 0)), (0.2, (0, 0, 900)))
+        settings = self.settings(landing=2)
+        samples = {1: launch, 2: landing}
+        fast = feedback("fwdhop", samples, self.hz, settings)["uncertainty"]
+        settings["uncertainty"] = {"native_hz": 1200}
+        slow = feedback("fwdhop", samples, self.hz, settings)["uncertainty"]
+        self.assertLess(slow["lower"], fast["lower"])
+        self.assertGreater(slow["upper"], fast["upper"])
+
+    def test_hop_noisy_flight_keeps_distance_and_flags_timing(self):
+        vectors = self.trace((0.5, (0, 0, G * 70)), (0.2, (700, 0, 950)),
+                             (0.19, (0, 0, 0)), (0.002, (0, 0, -30)),
+                             (0.208, (0, 0, 0)), (0.2, (0, 0, 900)))
+        result = feedback("fwdhop", {1: vectors}, self.hz, self.settings())
+        self.assertAlmostEqual(result["distance"], 80, delta=0.2)
+        self.assertEqual(result["uncertainty"], {"status": "timing_unclear"})
 
 
 class CaptureTests(unittest.TestCase):

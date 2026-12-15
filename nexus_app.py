@@ -179,6 +179,41 @@ def find_capture(folder, name, timeout=4):
     return False
 
 
+def hop_uncertainty_options(config):
+    profile = config.get("hopForceProfile", "unknown")
+    source = config.get("hopSource", "unknown")
+    if profile not in {"unknown", "bms600900", "custom"} or source not in {"unknown", "analog", "digital"}:
+        raise ValueError("Check the hop force plate and acquisition settings.")
+
+    def optional_number(key, low, high):
+        raw = config.get(key)
+        if raw in (None, ""):
+            return None
+        value = float(raw)
+        if not low <= value <= high:
+            raise ValueError(f"Check the hop uncertainty inputs. Expected a value from {low:g} to {high:g}.")
+        return value
+
+    scale, cross = None, None
+    if profile == "bms600900":
+        scale, cross = 0.005, 0.002
+    if profile == "custom":
+        scale_percent = optional_number("hopForceAccuracy", 0, 100)
+        cross_percent = optional_number("hopCrosstalk", 0, 100)
+        scale = scale_percent / 100 if scale_percent is not None else None
+        cross = cross_percent / 100 if cross_percent is not None else None
+
+    adc = {}
+    if source == "analog":
+        for axis, key in (("adc_x", "hopForwardNV"), ("adc_z", "hopVerticalNV")):
+            newtons_per_volt = optional_number(key, 0.001, 1_000_000)
+            if newtons_per_volt is not None:
+                # Vicon Lock Lab's published 10 mV figure is one sensitivity allowance.
+                adc[axis] = 0.010 * newtons_per_volt
+    return dict(scale=scale, cross=cross, source=source,
+                native_hz=optional_number("hopNativeHz", 10, 192_000), **adc)
+
+
 def force_options(task, config):
     if task not in FORCE_TASKS:
         return {}
@@ -192,7 +227,10 @@ def force_options(task, config):
         raise ValueError("Check the plate IDs, heading and 5–100 N contact threshold in Setup.")
     if mass is not None and not 15 <= mass <= 300:
         raise ValueError("Enter a body mass between 15 and 300 kg, or leave it blank.")
-    return dict(plate=plate, landing=landing, threshold=threshold, heading=heading, mass=mass)
+    options = dict(plate=plate, landing=landing, threshold=threshold, heading=heading, mass=mass)
+    if task == "fwdhop":
+        options["uncertainty"] = hop_uncertainty_options(config)
+    return options
 
 
 class NexusSession:

@@ -35,6 +35,8 @@ DEFAULT_DATASTREAM_HOST = "localhost:801"
 DATASTREAM_SUCCESS = 2
 DATASTREAM_NO_FRAME = 10
 DATASTREAM_FRAME_TIMEOUT = 2.0
+TRIGGER_BROADCAST_ADDRESS = "255.255.255.255"
+TRIGGER_SOURCE_PORT = 31
 # Nexus's Device tree order on this workstation differs from the DataStream SDK
 # order. These are the physical plate labels shown by Nexus for SDK indices 0–3.
 NEXUS_PLATE_BY_DATASTREAM_INDEX = {0: 4, 1: 3, 2: 1, 3: 2}
@@ -127,7 +129,7 @@ def resolve_trigger_addresses(address, port, listener_addresses=None):
         if len(addresses) == 1 and addresses[0] == str(target):
             return addresses, ""
         destinations = ", ".join(addresses)
-        return addresses, f"Sending the Nexus trigger to its local UDP interfaces instead of loopback: {destinations}."
+        return addresses, f"Sending a UDP broadcast and local Nexus triggers to {destinations}."
     raise ValueError(
         f"No local Nexus UDP receiver was found on port {port}. In Nexus, set Start/Stop over network to Receive, then Arm and Lock."
     )
@@ -171,16 +173,33 @@ def choose_nexus_session_folder(current=""):
 def send_trigger(action, name, address, port, rep):
     packet = ET.Element(f"Capture{action}", {"RESULT": "SUCCESS"} if action == "Stop" else {})
     ET.SubElement(packet, "Name", VALUE=name)
-    if action == "Start" and rep == 1:
-        ET.SubElement(packet, "Notes", VALUE="Calibration trial")
-    ET.SubElement(packet, "Delay", VALUE="0")
+    if action == "Start":
+        notes = "Calibration trial" if rep == 1 else ""
+        ET.SubElement(packet, "Notes", VALUE=notes)
+        ET.SubElement(packet, "Description", VALUE="")
+    ET.SubElement(packet, "DatabasePath", VALUE="")
+    ET.SubElement(packet, "Delay", VALUE="33")
     ET.SubElement(packet, "PacketID", VALUE=str(uuid4().int % 2147483647))
-    payload = ET.tostring(packet, encoding="utf-8", xml_declaration=True) + b"\0"
+    declaration = b'<?xml version="1.0" encoding="UTF-8" standalone="no" ?>'
+    payload = declaration + ET.tostring(packet, encoding="utf-8") + b"\0"
     destinations = address if isinstance(address, (list, tuple)) else [address]
+    errors = []
+    sent = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
         sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        for destination in destinations:
-            sender.sendto(payload, (destination, port))
+        try:
+            sender.bind(("", TRIGGER_SOURCE_PORT))
+        except OSError:
+            pass
+        for destination in [TRIGGER_BROADCAST_ADDRESS, *destinations]:
+            try:
+                sender.sendto(payload, (destination, port))
+            except OSError as exc:
+                errors.append(exc)
+            else:
+                sent += 1
+    if not sent and errors:
+        raise errors[0]
 
 
 class _COutputCount(ctypes.Structure):
@@ -791,6 +810,9 @@ class NexusSession:
             if not 1 <= port <= 65535:
                 raise ValueError("Enter a UDP port between 1 and 65535.")
             addresses, route_note = resolve_trigger_addresses(address, port)
+            route_note = route_note or (
+                f"Sending the Nexus trigger by UDP broadcast and directly to {', '.join(addresses)}."
+            )
             options = force_options(task, config)
             hz = None
             force_warning = ""

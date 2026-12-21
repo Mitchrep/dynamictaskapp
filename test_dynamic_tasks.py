@@ -118,14 +118,20 @@ class CaptureTests(unittest.TestCase):
         name = "jumpcut90_01"
         send_trigger("Start", name, "127.0.0.1", 30, 1)
         send_trigger("Stop", name, "127.0.0.1", 30, 1)
-        start, stop = (call.args for call in sender.sendto.call_args_list)
-        self.assertEqual(start[1], ("127.0.0.1", 30))
+        start, start_fallback, stop, stop_fallback = (
+            call.args for call in sender.sendto.call_args_list
+        )
+        self.assertEqual(start[1], ("255.255.255.255", 30))
+        self.assertEqual(start_fallback[1], ("127.0.0.1", 30))
         self.assertTrue(start[0].endswith(b"\0"))
+        self.assertEqual(start[0], start_fallback[0])
+        self.assertEqual(stop[0], stop_fallback[0])
         a, b = ET.fromstring(start[0][:-1]), ET.fromstring(stop[0][:-1])
         self.assertEqual((a.tag, b.tag), ("CaptureStart", "CaptureStop"))
         self.assertEqual(a.find("Name").get("VALUE"), name)
         self.assertEqual(a.find("Notes").get("VALUE"), "Calibration trial")
         self.assertNotEqual(a.find("PacketID").get("VALUE"), b.find("PacketID").get("VALUE"))
+        sender.bind.assert_called_with(("", 31))
         factory.assert_called_with(socket.AF_INET, socket.SOCK_DGRAM)
 
     @patch("nexus_app.ForceStream")
@@ -202,7 +208,7 @@ class NexusMappingTests(unittest.TestCase):
         with patch("nexus_app.local_udp_listener_addresses", return_value=["192.168.10.1"]):
             address, note = resolve_trigger_address("127.0.0.1", 30)
         self.assertEqual(address, "192.168.10.1")
-        self.assertIn("instead of loopback", note)
+        self.assertIn("UDP broadcast", note)
 
     def test_loopback_fails_clearly_when_nexus_is_not_listening(self):
         with patch("nexus_app.local_udp_listener_addresses", return_value=[]):

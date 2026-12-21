@@ -8,28 +8,135 @@ import math
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from stat import S_ISREG
 from threading import Condition, Lock, Thread
 from urllib.parse import urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
-from metrics import FeedbackError, feedback
+from metrics import COD_TASKS, CUT_TASKS, FeedbackError, feedback, static_body_mass
 
 ROOT = Path(__file__).resolve().parent
-TASKS = {"sldj", "fwdhop", "jumpcut90", "anticipatedCODR", "unanticipatedCODR"}
-FORCE_TASKS = {"sldj", "fwdhop", "jumpcut90"}
-TRIAL_EXTENSIONS = {".x2d", ".xcp", ".enf", ".c3d", ".trial"}
+TASKS = {"sldj", "fwdhop"} | CUT_TASKS
+TASK_PLATE = 3
+STATIC_TRIAL = "static01"
+OPTICAL_CAPTURE = (".x2d",)
+DEVICE_CAPTURE = (".x1d",)
+TRIAL_EXTENSIONS = {*OPTICAL_CAPTURE, *DEVICE_CAPTURE, ".xcp", ".enf", ".c3d", ".trial"}
 MAX_FORCE_SECONDS = 120
 DEFAULT_DATASTREAM_HOST = "localhost:801"
 DATASTREAM_SUCCESS = 2
 DATASTREAM_NO_FRAME = 10
 DATASTREAM_FRAME_TIMEOUT = 2.0
+# Nexus's Device tree order on this workstation differs from the DataStream SDK
+# order. These are the physical plate labels shown by Nexus for SDK indices 0–3.
+NEXUS_PLATE_BY_DATASTREAM_INDEX = {0: 4, 1: 3, 2: 1, 3: 2}
+
+
+def nexus_plate_id_for_datastream_index(index):
+    index = int(index)
+    return NEXUS_PLATE_BY_DATASTREAM_INDEX.get(index, index + 1)
+
+
+def local_udp_listener_addresses(port):
+    """Return IPv4 addresses where the local Nexus process listens on port."""
+    if os.name != "nt":
+        return []
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        get_table = iphlpapi.GetExtendedUdpTable
+        get_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong), ctypes.c_int,
+                              ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        get_table.restype = ctypes.c_ulong
+        required = ctypes.c_ulong(0)
+        result = get_table(None, ctypes.byref(required), 0, socket.AF_INET, 1, 0)
+        if result not in (0, 122) or required.value < 4:
+            return []
+        table = ctypes.create_string_buffer(required.value)
+        result = get_table(ctypes.cast(table, ctypes.c_void_p), ctypes.byref(required),
+                           0, socket.AF_INET, 1, 0)
+        if result != 0 or required.value < 4:
+            return []
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        open_process.restype = ctypes.c_void_p
+        query_image = kernel32.QueryFullProcessImageNameW
+        query_image.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p,
+                                ctypes.POINTER(ctypes.c_ulong)]
+        query_image.restype = ctypes.c_int
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+
+        raw = table.raw
+        count = struct.unpack_from("<I", raw, 0)[0]
+        row_size = 12  # MIB_UDPROW_OWNER_PID: address, port, process id
+        if count > (required.value - 4) // row_size:
+            return []
+        result_addresses = []
+        for row in range(count):
+            address_value, port_value, pid = struct.unpack_from("<III", raw, 4 + row * row_size)
+            if socket.ntohs(port_value & 0xFFFF) != int(port):
+                continue
+            handle = open_process(0x1000, 0, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                continue
+            try:
+                image = ctypes.create_unicode_buffer(32768)
+                image_size = ctypes.c_ulong(len(image))
+                if not query_image(handle, 0, image, ctypes.byref(image_size)):
+                    continue
+                if Path(image.value).name.casefold() != "nexus.exe":
+                    continue
+            finally:
+                close_handle(handle)
+            address = socket.inet_ntoa(struct.pack("<I", address_value))
+            if address not in result_addresses:
+                result_addresses.append(address)
+        return result_addresses
+    except (AttributeError, OSError, TypeError, ValueError):
+        return []
+
+
+def resolve_trigger_addresses(address, port, listener_addresses=None):
+    """Route a loopback shortcut to every local interface bound by Nexus."""
+    target = ipaddress.IPv4Address(address)
+    if not target.is_loopback:
+        return [str(target)], ""
+    listeners = (local_udp_listener_addresses(port) if listener_addresses is None
+                 else listener_addresses)
+    parsed = []
+    for listener in listeners:
+        try:
+            parsed.append(ipaddress.IPv4Address(listener))
+        except ipaddress.AddressValueError:
+            continue
+    if any(item.is_unspecified for item in parsed):
+        return [str(target)], ""
+    addresses = [str(item) for item in parsed if not item.is_multicast]
+    if addresses:
+        if len(addresses) == 1 and addresses[0] == str(target):
+            return addresses, ""
+        destinations = ", ".join(addresses)
+        return addresses, f"Sending the Nexus trigger to its local UDP interfaces instead of loopback: {destinations}."
+    raise ValueError(
+        f"No local Nexus UDP receiver was found on port {port}. In Nexus, set Start/Stop over network to Receive, then Arm and Lock."
+    )
+
+
+def resolve_trigger_address(address, port, listener_addresses=None):
+    """Return one routed address for callers that need a single destination."""
+    addresses, note = resolve_trigger_addresses(address, port, listener_addresses)
+    return addresses[0], note
 
 
 def choose_nexus_session_folder(current=""):
@@ -69,9 +176,11 @@ def send_trigger(action, name, address, port, rep):
     ET.SubElement(packet, "Delay", VALUE="0")
     ET.SubElement(packet, "PacketID", VALUE=str(uuid4().int % 2147483647))
     payload = ET.tostring(packet, encoding="utf-8", xml_declaration=True) + b"\0"
+    destinations = address if isinstance(address, (list, tuple)) else [address]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
         sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        sender.sendto(payload, (address, port))
+        for destination in destinations:
+            sender.sendto(payload, (destination, port))
 
 
 class _COutputCount(ctypes.Structure):
@@ -218,8 +327,8 @@ class ViconNativeClient:
                     values = []
                     break
                 values.append(list(force.vector))
-            # Nexus names plates #1..N; the SDK API itself indexes them 0..N-1.
-            vectors[str(index + 1)] = values
+            # Translate SDK enumeration to the physical Nexus plate number.
+            vectors[str(nexus_plate_id_for_datastream_index(index))] = values
         return frame.frame, rate.rate, vectors
 
     def close(self):
@@ -433,7 +542,10 @@ class ForceStream:
             "error": self.error, "frame": self.last_frame, "frameRate": self.frame_rate,
             "forceRate": self.force_rate, "ageMs": age_ms,
             "plateCount": self.plate_count if fresh else 0,
-            "plateIds": list(range(1, self.plate_count + 1)) if fresh else [],
+            "plateIds": sorted(nexus_plate_id_for_datastream_index(index)
+                                for index in range(self.plate_count)) if fresh else [],
+            "plateMapping": {str(index + 1): nexus_plate_id_for_datastream_index(index)
+                             for index in range(self.plate_count)},
             "plates": list(self.plates) if fresh else [],
         }
 
@@ -515,26 +627,55 @@ class ForceStream:
             thread.join(timeout=2)
 
 
+def nexus_session_folder(path):
+    if isinstance(path, str):
+        folder = Path(path.strip())
+        if folder.is_absolute() and folder.is_dir():
+            return folder
+    raise ValueError("Choose the exact session folder open in Nexus in Nexus setup.")
+
+
 def trial_files(folder, trial):
     trial = trial.lower()
     return [file for file in folder.iterdir()
-            if file.is_file() and file.suffix.lower() in TRIAL_EXTENSIONS
-            and (file.stem.lower() == trial or file.name.lower() == f"{trial}.trial.enf")]
+            if file.suffix.lower() in TRIAL_EXTENSIONS
+            and (file.stem.lower() == trial or file.name.lower() == f"{trial}.trial.enf")
+            and file.is_file()]
 
 
-def find_capture(folder, name, timeout=4):
-    """Look for Nexus's optical capture file after Stop in Receive mode."""
+def capture_signature(folder, name, extensions):
+    """Return the sizes and write times of all required Nexus files, if present."""
+    signature = []
+    for extension in extensions:
+        try:
+            file = (folder / (name + extension)).stat()
+        except FileNotFoundError:
+            return None
+        if not S_ISREG(file.st_mode) or file.st_size == 0:
+            return None
+        signature.append((file.st_size, file.st_mtime_ns))
+    return signature
+
+
+def static_file_status(folder):
+    device_file = capture_signature(folder, STATIC_TRIAL, DEVICE_CAPTURE)
+    static_id = None
+    if device_file:
+        size, modified = device_file[0]
+        static_id = f"{size}:{modified}"
+    return {"staticId": static_id,
+            "staticOptical": bool(capture_signature(folder, STATIC_TRIAL, OPTICAL_CAPTURE))}
+
+
+def find_capture(folder, name, timeout=20, *, extensions=OPTICAL_CAPTURE):
+    """Wait for all requested Nexus files to appear and finish changing."""
     deadline = time.monotonic() + timeout
     previous = None
     while time.monotonic() < deadline:
-        for file in trial_files(folder, name):
-            if file.suffix.lower() != ".x2d":
-                continue
-            stat = file.stat()
-            signature = (stat.st_size, stat.st_mtime_ns)
-            if stat.st_size > 0 and signature == previous:
-                return True
-            previous = signature
+        signature = capture_signature(folder, name, extensions)
+        if signature is not None and signature == previous:
+            return True
+        previous = signature
         time.sleep(0.25)
     return False
 
@@ -575,19 +716,22 @@ def hop_uncertainty_options(config):
 
 
 def force_options(task, config):
-    if task not in FORCE_TASKS:
+    if task not in TASKS:
         return {}
-    plate = int(config["hopPlate"] if task == "fwdhop" else
-                config["cutPlate"] if task == "jumpcut90" else config["dropPlate"])
-    landing = int(config["hopLanding"] or plate) if task == "fwdhop" else plate
-    threshold = float(config["threshold"])
-    heading = float(config["hopHeading" if task == "fwdhop" else "cutHeading"]) if task != "sldj" else 0
+    threshold = float(config.get("threshold", 20))
+    heading = 0.0
+    if task == "fwdhop":
+        heading = float(config.get("hopHeading", 0))
+    elif task in COD_TASKS:
+        heading = float(config.get("codHeading", 45))
+    elif task in CUT_TASKS:
+        heading = float(config.get("cutHeading", 90))
     mass = float(config["mass"]) if task == "fwdhop" and config.get("mass") else None
-    if plate < 1 or landing < 1 or not 5 <= threshold <= 100 or not math.isfinite(heading):
-        raise ValueError("Check the plate IDs, heading and 5–100 N contact threshold in Setup.")
+    if not 5 <= threshold <= 100 or not math.isfinite(heading):
+        raise ValueError("Check the heading and 5–100 N contact threshold in Nexus setup.")
     if mass is not None and not 15 <= mass <= 300:
         raise ValueError("Enter a body mass between 15 and 300 kg, or leave it blank.")
-    options = dict(plate=plate, landing=landing, threshold=threshold, heading=heading, mass=mass)
+    options = dict(plate=TASK_PLATE, landing=TASK_PLATE, threshold=threshold, heading=heading, mass=mass)
     if task == "fwdhop":
         options["uncertainty"] = hop_uncertainty_options(config)
     return options
@@ -600,57 +744,76 @@ class NexusSession:
         self.last_result = None
         self.force_stream = ForceStream()
 
-    def status(self):
+    def status(self, session_path=""):
         with self.lock:
             active = self.active
+            static = {"staticId": None, "staticOptical": False}
+            if session_path and (not active or active["trial"] != STATIC_TRIAL):
+                try:
+                    static = static_file_status(nexus_session_folder(session_path))
+                except (ValueError, OSError):
+                    pass
             return {"active": active["trial"] if active else None, "last": self.last_result,
-                    "stream": self.force_stream.status()}
+                    "stream": self.force_stream.status(), **static}
 
     def configure(self, data):
         with self.lock:
             if self.active:
                 raise ValueError("Stop the current Nexus trial before changing the DataStream host.")
-            return {"stream": self.force_stream.configure(data.get("host"))}
+            static = static_file_status(nexus_session_folder(data["folder"])) if "folder" in data else {}
+            return {"stream": self.force_stream.configure(data.get("host")), **static}
 
     def start(self, data):
         with self.lock:
             if self.active:
                 raise ValueError("Stop the current Nexus trial first.")
-            task, rep = data["task"], data["rep"]
-            if task not in TASKS or type(rep) is not int or rep not in range(1, 5):
+            task, rep = data["task"], data.get("rep")
+            is_static = task == STATIC_TRIAL
+            if not is_static and (task not in TASKS or type(rep) is not int or rep not in range(1, 5)):
                 raise ValueError("Choose one of the five tasks and rep 01–04.")
-            trial = f"{task}_{rep:02d}"
+            trial = STATIC_TRIAL if is_static else f"{task}_{rep:02d}"
+            if is_static:
+                rep = None
             config = data["config"]
-            folder = Path(config["folder"].strip())
-            if not folder.is_absolute() or not folder.is_dir():
-                raise ValueError("Setup needs the full path of the active Nexus session folder.")
+            folder = nexus_session_folder(config["folder"])
+            static = static_file_status(folder)
+            if is_static and static["staticId"]:
+                return {"trial": STATIC_TRIAL, "saved": True, **static}
+            if not is_static and not static["staticId"]:
+                raise ValueError("Record and save static01 in this Nexus session before starting a task.")
             if trial_files(folder, trial):
+                if is_static:
+                    raise ValueError("Incomplete static01 files already exist. Check that the trial has finished saving in Nexus. "
+                                     "If the capture is incomplete, rename it in Nexus before retrying.")
                 raise ValueError(f"{trial} already exists in the Nexus session folder. Select an unused rep.")
             address = str(ipaddress.IPv4Address(config.get("address") or "127.0.0.1"))
             port = int(config.get("port") or 30)
             if not 1 <= port <= 65535:
                 raise ValueError("Enter a UDP port between 1 and 65535.")
+            addresses, route_note = resolve_trigger_addresses(address, port)
             options = force_options(task, config)
             hz = None
-            if options:
-                self.force_stream.configure(config.get("host") or DEFAULT_DATASTREAM_HOST)
-                hz = self.force_stream.wait_ready({options["plate"], options["landing"]})
-            try:
-                send_trigger("Start", trial, address, port, rep)
-            except OSError:
-                raise
-            if options:
+            force_warning = ""
+            self.force_stream.configure(config.get("host") or DEFAULT_DATASTREAM_HOST)
+            if is_static:
                 try:
-                    hz = self.force_stream.begin_capture({options["plate"], options["landing"]})
+                    hz = self.force_stream.begin_capture({3, 4})
                 except FeedbackError:
-                    try:
-                        send_trigger("Stop", trial, address, port, rep)
-                    except OSError:
-                        pass
-                    raise
+                    force_warning = "Synchronized FP3 and FP4 samples were unavailable to estimate body mass."
+            else:
+                plates = {options["plate"], options["landing"]}
+                self.force_stream.wait_ready(plates)
+                hz = self.force_stream.begin_capture(plates)
+            try:
+                send_trigger("Start", trial, addresses, port, rep)
+            except OSError:
+                if hz is not None:
+                    self.force_stream.end_capture()
+                raise
             self.active = dict(trial=trial, task=task, rep=rep, folder=folder,
-                               options=options, address=address, port=port, id=uuid4().hex)
-            return {"trial": trial, "hz": hz}
+                               options=options, force_capture=hz is not None, force_warning=force_warning,
+                               address=addresses, port=port, id=uuid4().hex)
+            return {"trial": trial, "hz": hz, "triggerAddress": ", ".join(addresses), "routeNote": route_note}
 
     def stop(self):
         with self.lock:
@@ -659,23 +822,42 @@ class NexusSession:
                 return self.last_result
             trial, task = active["trial"], active["task"]
             send_trigger("Stop", trial, active["address"], active["port"], active["rep"])
-            values, warning = {}, ""
+            is_static = trial == STATIC_TRIAL
+            values, warning = {}, active["force_warning"]
             hz = None
-            if active["options"]:
+            if active["force_capture"]:
                 try:
                     samples, hz, capture_error = self.force_stream.end_capture()
                     if capture_error:
                         raise FeedbackError(capture_error)
-                    values = feedback(task, samples, hz, active["options"])
+                    if is_static:
+                        values["mass"] = static_body_mass(samples[3], samples[4], hz)
+                    else:
+                        values = feedback(task, samples, hz, active["options"])
                 except FeedbackError as exc:
                     warning = str(exc)
+            static = {}
             try:
-                saved = find_capture(active["folder"], trial)
+                extensions = DEVICE_CAPTURE if is_static else OPTICAL_CAPTURE
+                saved = find_capture(active["folder"], trial, extensions=extensions)
+                if is_static and saved:
+                    static = static_file_status(active["folder"])
+                    saved = bool(static["staticId"])
             except OSError as exc:
                 saved = False
                 warning = f"{warning} Session folder check failed ({exc}).".strip()
+            if is_static and not saved:
+                warning = (
+                    f"No saved static01 device file (.x1d) was found in {active['folder']}. "
+                    "Check the active Nexus session and the Device Data setting."
+                )
+            elif not saved and not warning:
+                warning = (
+                    f"No matching .x2d capture was found in {active['folder']}. Confirm this is the exact "
+                    "participant or pilot session folder open in Nexus, and that Optical Camera Data is selected."
+                )
             self.last_result = dict(trial=trial, values=values, warning=warning, saved=saved,
-                                    hz=hz, id=active["id"])
+                                    hz=hz, id=active["id"], triggerAddress=", ".join(active["address"]), **static)
             self.active = None
             return self.last_result
 
@@ -724,6 +906,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(length))
             if path == "/api/configure":
                 result = self.server.session.configure(data)
+            elif path == "/api/status":
+                result = self.server.session.status(data.get("folder", ""))
             elif path == "/api/pick-folder":
                 result = {"folder": choose_nexus_session_folder(data.get("current", ""))}
             elif path == "/api/start":

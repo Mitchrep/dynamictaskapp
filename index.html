@@ -63,6 +63,7 @@
   .dta .metrics { flex: 1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
   .dta .metric { padding: 10px 12px; border-radius: 8px; min-width: 0; min-height: 108px; background: #263c32; display: flex; flex-direction: column; justify-content: space-between; }
   .dta .metric:first-child { color: var(--accent-ink); background: var(--accent); }
+  .dta .metric:only-child { grid-column: 1 / -1; }
   .dta .metric h3 { font-size: clamp(11px, 1.65vw, 14px); font-weight: 650; }
   .dta .measure { font-weight: 650; font-variant-numeric: tabular-nums; display: flex; gap: 2px 5px; align-items: baseline; flex-wrap: wrap; }
   .dta .measure b { font-size: clamp(24px, 6vw, 66px); line-height: 1.12; font-weight: 660; letter-spacing: -.045em; white-space: nowrap; }
@@ -111,6 +112,7 @@
     </div>
     <div class="top-actions">
       <span class="status-pill" id="capture-status">Simulation</span>
+      <button id="static-trial" type="button">Static trial</button>
       <button id="settings-button" hidden>Nexus setup</button>
       <button id="new-session">New session</button>
     </div>
@@ -139,10 +141,11 @@
         <p class="feedback-note" id="feedback-note"></p>
       </section>
       <div class="controls">
-        <button class="control primary" id="start">Start trial</button>
+        <button class="control primary" id="start" aria-describedby="static-requirement" disabled>Start trial</button>
         <button class="control" id="stop" disabled>Stop trial</button>
         <button class="control next" id="next">Next condition →</button>
       </div>
+      <p class="message muted" id="static-requirement">Record and save static01 before starting the tasks.</p>
       <p class="message muted" id="message" role="status"></p>
     </main>
   </div>
@@ -158,11 +161,14 @@
     <form method="dialog" id="settings-form">
       <h2>Nexus setup</h2>
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
+      <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
+      <p class="muted"><strong>Force plate:</strong> All task feedback uses physical Nexus FP3.</p>
+      <p class="muted"><strong>Nexus plate mapping:</strong> DataStream plate order 1, 2, 3, 4 maps to Nexus FP4, FP3, FP1, FP2. The app displays and analyzes the Nexus plate labels. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
         <div class="full folder-setting">
           <label for="nexus-session-folder">Participant or pilot session folder open in Nexus</label>
           <div class="folder-picker">
-            <input id="nexus-session-folder" name="folder" required placeholder="D:\Mitch Repsevicius\Participant\Pilot">
+            <input id="nexus-session-folder" name="folder" required placeholder="D:\Mitch Repsevicius\Pilot\<active session folder>">
             <button type="button" class="control" id="choose-folder">Choose folder…</button>
           </div>
           <p class="muted folder-hint" id="folder-picker-status" role="status" aria-live="polite">Choose the existing D: folder that is open as the session in Nexus.</p>
@@ -170,12 +176,13 @@
         <label>UDP address<input name="address" required></label>
         <label>UDP port<input name="port" type="number" min="1" max="65535" required></label>
         <label class="full">DataStream host and port<input name="host" required></label>
-        <label>Drop jump force plate #<input name="dropPlate" type="number" min="1" required></label>
-        <label>Jump-cut force plate #<input name="cutPlate" type="number" min="1" required></label>
-        <label>Hop takeoff force plate #<input name="hopPlate" type="number" min="1" required></label>
-        <label>Hop landing force plate #<input name="hopLanding" type="number" min="1" placeholder="Same as takeoff"></label>
+        <label>Drop jump force plate #<input name="dropPlate" type="number" min="1" required disabled></label>
+        <label>Jump-cut force plate #<input name="cutPlate" type="number" min="1" required disabled></label>
+        <label>Hop takeoff force plate #<input name="hopPlate" type="number" min="1" required disabled></label>
+        <label>Hop landing force plate #<input name="hopLanding" type="number" min="1" disabled></label>
         <label>Hop heading (° from global +X)<input name="hopHeading" type="number" step="any" required></label>
-        <label>Cut heading (° from global +X)<input name="cutHeading" type="number" step="any" required></label>
+        <label>Jump-cut exit heading (° from global +X)<input name="cutHeading" type="number" step="any" required></label>
+        <label>Anticipated and unanticipated cut heading (° from global +X)<input name="codHeading" type="number" step="any" required></label>
         <label>Contact threshold (N)<input name="threshold" type="number" min="5" max="100" step="any" required></label>
         <label>Body mass (kg)<input name="mass" type="number" min="15" max="300" step="any" placeholder="Estimate from quiet standing"></label>
       </div>
@@ -210,6 +217,8 @@
   "use strict";
   const root = document.getElementById("strength-acl-console");
   const $ = id => root.querySelector("#" + id);
+  const staticTrial = "static01";
+  const cutImpulse = ["impulse", "Cutting impulse · FP3", "N·s", 1];
   const tasks = {
     sldj: { title: "Single-leg drop vertical jump", note: "Rebound and land on the selected plate.",
       metrics: [["height", "Jump height", "cm", 1], ["flight", "Flight time", "ms", 0]] },
@@ -217,8 +226,8 @@
       metrics: [["distance", "Estimated hop distance", "cm", 1], ["flight", "Flight time", "ms", 0]] },
     jumpcut90: { title: "Jump to cut 90°", note: "Cue: fast and hard off the plate.",
       metrics: [["impulse", "Lateral impulse", "N·s", 1], ["gct", "Ground contact time", "ms", 0]] },
-    anticipatedCODR: { title: "Anticipated right cut", note: "Capture only.", metrics: [] },
-    unanticipatedCODR: { title: "Unanticipated cut", note: "Capture only.", metrics: [] }
+    anticipatedCODR: { title: "Anticipated right cut", metrics: [cutImpulse] },
+    unanticipatedCODR: { title: "Unanticipated cut", metrics: [cutImpulse] }
   };
   const pad = number => String(number).padStart(2, "0");
   const trialId = (task, rep) => task + "_" + pad(rep);
@@ -230,7 +239,9 @@
       ...rep, uncertainty: {lower: rep.distance - 0.8, upper: rep.distance + 0.8, status: "configured"}
     })),
     jumpcut90: [{impulse: 46.8, gct: 231}, {impulse: 49.6, gct: 218},
-                {impulse: 48.2, gct: 223}, {impulse: 50.1, gct: 216}]
+                {impulse: 48.2, gct: 223}, {impulse: 50.1, gct: 216}],
+    anticipatedCODR: [44.2, 48.6, 47.1, 49.2].map(impulse => ({impulse})),
+    unanticipatedCODR: [39.8, 43.9, 45.2, 44.6].map(impulse => ({impulse}))
   };
   /* LIVE API START */
   const live = location.protocol === "http:" && ["127.0.0.1", "localhost"].includes(location.hostname) && !location.search.includes("demo");
@@ -263,10 +274,16 @@
   }
   let state = read(mode, null) || newSession();
   let config = {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
-    dropPlate: 1, hopPlate: 1, hopLanding: "", cutPlate: 1, hopHeading: 0, cutHeading: 90, threshold: 20, mass: "",
+    dropPlate: 3, hopPlate: 3, hopLanding: 3, cutPlate: 3, hopHeading: 0, cutHeading: 90, codHeading: 45, threshold: 20, mass: "",
     hopForceProfile: "unknown", hopSource: "unknown", hopNativeHz: "", ...read("config", {})};
+  Object.assign(config, {dropPlate: 3, hopPlate: 3, hopLanding: 3, cutPlate: 3});
+  write("config", config);
   let active = null;
   let busy = live;
+  let staticId = !live && state.staticSaved ? "simulation" : null;
+  let staticOptical = false;
+  let showingStatic = false;
+  let actionVersion = 0;
   let connected = !live;
   let forceStream = {state: live ? "connecting" : "simulation", plates: []};
   let syncPending = false;
@@ -279,6 +296,7 @@
     return reps.find(rep => !state.results[trialId(task, rep)]?.saved) || 4;
   }
   function selectTask(task) {
+    showingStatic = false;
     state.task = task;
     state.rep = firstOpen(task);
     persist();
@@ -326,6 +344,8 @@
     const [key, rep] = [state.task, state.rep];
     const task = tasks[key];
     const trial = trialId(key, rep);
+    const staticActive = active === staticTrial;
+    const staticView = showingStatic || staticActive;
     const locked = busy || Boolean(active);
     const done = Object.values(state.results).filter(result => result.saved).length;
     $("capture-status").textContent = live
@@ -378,16 +398,19 @@
     $("settings-button").hidden = !live;
     $("settings-button").disabled = locked;
     $("new-session").disabled = locked;
-    $("task-position").textContent = "Task " + (state.order.indexOf(key) + 1) + " of " + state.order.length;
-    $("task-title").textContent = task.title;
-    $("trial-id").textContent = trial;
+    $("static-trial").disabled = busy || Boolean(active && !staticActive);
+    $("static-trial").textContent = staticActive ? "Stop static trial" : staticId ? "Static trial · saved" : "Static trial";
+    $("task-position").textContent = staticView ? "Session setup" : "Task " + (state.order.indexOf(key) + 1) + " of " + state.order.length;
+    $("task-title").textContent = staticView ? "Static trial" : task.title;
+    $("trial-id").textContent = staticView ? staticTrial : trial;
     $("tasks").innerHTML = state.order.map((id, index) => {
       const count = reps.filter(n => state.results[trialId(id, n)]?.saved).length;
-      return '<li><button class="task" data-task="' + id + '" aria-current="' + (id === key) + '"' +
+      return '<li><button class="task" data-task="' + id + '" aria-current="' + (!staticView && id === key) + '"' +
         (locked ? ' disabled' : '') + '><span class="order">' + pad(index + 1) +
         '</span><span><strong>' + tasks[id].title + '</strong><small>' + count +
         ' / 4 recorded</small></span></button></li>';
     }).join("");
+    $("reps").hidden = staticView;
     $("reps").innerHTML = reps.map(n => {
       const result = state.results[trialId(key, n)];
       const label = result?.saved ? "Recorded" : result ? "Verify in Nexus" : "";
@@ -397,11 +420,35 @@
     }).join("");
     $("progress-text").textContent = done + " of 20 reps recorded";
     $("progress-bar").value = done;
-    const needsForce = ["sldj", "fwdhop", "jumpcut90"].includes(key);
-    $("start").disabled = locked || (live && needsForce && !connected) || Boolean(state.results[trial]?.saved);
+    $("static-requirement").hidden = staticView || Boolean(staticId);
+    $("start").hidden = staticView;
+    $("start").disabled = locked || !staticId || (live && !connected) || Boolean(state.results[trial]?.saved);
     $("stop").disabled = busy || !active;
     $("stop").classList.toggle("stop", Boolean(active));
+    $("stop").textContent = staticView ? "Stop static trial" : "Stop trial";
     $("next").disabled = locked;
+    $("next").textContent = staticView ? "Back to tasks →" : "Next condition →";
+
+    $("feedback-title").textContent = staticView ? "Static capture" : "Rep feedback";
+    if (staticView) {
+      const measurement = state.staticMeasurement;
+      const verified = staticId && measurement?.plates === 34 && measurement.fileId === staticId && measurement.folder === (live ? config.folder : "");
+      const mass = verified ? measurement.mass : null;
+      $("feedback-rep").textContent = "";
+      $("metrics").hidden = !Number.isFinite(mass);
+      $("metrics").innerHTML = Number.isFinite(mass)
+        ? '<article class="metric"><h3>Body mass · FP3 + FP4</h3><div class="measure"><b>' +
+          mass.toFixed(1) + '</b><span>kg</span></div></article>' : "";
+      let note = "Use Static trial to record static01.";
+      if (staticActive) note = "Stand still with one foot on FP3 and one on FP4. Use Stop static trial to save.";
+      else if (staticId) {
+        note = !live ? "Simulated static01 saved." : staticOptical
+          ? "Nexus saved the optical marker and device files for static01."
+          : "Nexus saved the device file for static01. Check the optical marker file in Nexus.";
+      }
+      $("feedback-note").textContent = [note, verified && measurement.warning].filter(Boolean).join(" ");
+      return;
+    }
 
     const selected = state.results[trial] ? trial : state.last[key];
     const result = state.results[selected];
@@ -419,10 +466,13 @@
         '</span></div><p class="delta">' + delta + '</p></article>';
     }).join("");
     if (key === "fwdhop") renderHopFeedback(result);
-    $("feedback-note").textContent = result?.warning || task.note;
+    const isCOD = key === "anticipatedCODR" || key === "unanticipatedCODR";
+    $("feedback-note").textContent = result?.warning || (isCOD
+      ? "Signed impulse along " + config.codHeading + "° from global +X, from FP3 contact to toe-off."
+      : task.note);
   }
   function record(result, advance = true) {
-    if (!result || result.id === state.ignored || state.results[result.trial]?.id === result.id) return;
+    if (!result || result.trial === staticTrial || result.id === state.ignored || state.results[result.trial]?.id === result.id) return;
     const [task, rep] = result.trial.split("_");
     const last = state.last[task];
     const previous = last === result.trial ? state.results[last]?.previous : last;
@@ -445,47 +495,75 @@
     }
     persist();
   }
+  function rememberStatic(result) {
+    if (!staticId || !result?.saved || result.trial !== staticTrial || result.staticId !== staticId) return;
+    const folder = live ? config.folder : "";
+    if (state.staticMeasurement?.fileId === staticId && state.staticMeasurement.folder === folder) return;
+    state.staticMeasurement = {plates: 34, fileId: staticId, folder, mass: result.values?.mass, warning: result.warning};
+    persist();
+  }
   async function sync(configure = false) {
     if (!live || syncPending) return;
     syncPending = true;
+    const version = actionVersion;
     try {
       if (configure) await api("configure", {host: config.host});
-      const status = await api("status");
+      const status = await api("status", {folder: config.folder});
+      if (version !== actionVersion) return;
       forceStream = status.stream || {state: "connecting", plates: []};
       connected = forceStream.state === "streaming" && forceStream.plates?.length > 0;
+      staticId = status.staticId || null;
+      staticOptical = status.staticOptical;
+      rememberStatic(status.last);
       record(status.last, false);
       const previousActive = active;
       active = status.active;
       if (active && active !== previousActive) {
-        const [task, rep] = active.split("_");
-        state.task = task;
-        state.rep = Number(rep);
+        if (active === staticTrial) showingStatic = true;
+        else {
+          const [task, rep] = active.split("_");
+          state.task = task;
+          state.rep = Number(rep);
+          showingStatic = false;
+        }
         message("An active trigger was recovered. Check Nexus and use Stop trial.");
       }
     } catch (error) {
-      connected = false;
-      message("Open the app using the local Nexus launcher.", true);
+      if (version === actionVersion) {
+        connected = false;
+        message("The local Nexus app server is unavailable.", true);
+      }
     } finally {
       syncPending = false;
       render();
     }
   }
-  async function start() {
+  async function start(isStatic = false) {
     if (busy || active) return;
+    if (!isStatic && !staticId) return;
     if (live && !config.folder) {
       openSettings();
       return;
     }
-    const [task, rep] = [state.task, state.rep];
+    const [task, rep] = isStatic ? [staticTrial, null] : [state.task, state.rep];
+    showingStatic = isStatic;
+    actionVersion++;
     busy = true;
     render();
     try {
       if (live) {
         const result = await api("start", {task, rep, config});
+        if (isStatic && result.saved) {
+          staticId = result.staticId;
+          staticOptical = result.staticOptical;
+          message("static01 is already saved in this session.");
+          return;
+        }
         active = result.trial;
-        message("Start sent. Confirm Nexus is recording" + (result.hz ? " · force feed " + result.hz.toFixed(0) + " Hz." : "."));
+        const sent = result.routeNote || ("Start sent to Nexus at " + (result.triggerAddress || config.address) + ".");
+        message(sent + " Confirm Nexus is recording " + active + ".");
       } else {
-        active = trialId(task, rep);
+        active = isStatic ? staticTrial : trialId(task, rep);
         message("Simulated trial running. Stop to see the rep result.");
       }
     } catch (error) {
@@ -498,18 +576,33 @@
   }
   async function stop() {
     if (busy || !active) return;
+    const isStatic = active === staticTrial;
+    actionVersion++;
     busy = true;
     render();
     message(live ? "Sending Stop and checking the Nexus session folder…" : "Ending the simulation…");
     const [task, rep] = [state.task, state.rep];
     try {
       const result = live ? await api("stop", {}) : {
-        trial: active, id: String(Date.now()), values: demoSamples[task]?.[rep - 1] || {}, saved: true, warning: ""
+        trial: active, id: String(Date.now()), saved: true, warning: "",
+        staticId: isStatic ? "simulation" : null,
+        values: isStatic ? {mass: 70.4} : demoSamples[task]?.[rep - 1] || {}
       };
-      record(result);
       active = null;
-      const detail = result?.saved ? (live ? "Capture file found in Nexus" : "Simulated rep recorded") : "Stop sent. Verify this rep in Nexus";
-      message(detail + " · " + (result?.trial || trialId(task, rep)), !result?.saved);
+      if (isStatic) {
+        staticId = result?.staticId || null;
+        staticOptical = result?.staticOptical;
+        if (!live) state.staticSaved = Boolean(staticId);
+        rememberStatic(result);
+        message(staticId ? "static01 saved. Randomised tasks are ready."
+          : result?.warning || "Nexus has not saved static01 in the selected session folder.", !staticId);
+        return;
+      }
+      record(result);
+      const detail = result?.saved ? (live ? "Capture file found in Nexus" : "Simulated rep recorded")
+        : "Stop sent; capture file not found in the selected Nexus session folder";
+      const route = live && result?.triggerAddress ? " · " + result.triggerAddress : "";
+      message(detail + route + " · " + (result?.trial || trialId(task, rep)), !result?.saved);
     } catch (error) {
       await sync();
       message(error.message, true);
@@ -566,17 +659,20 @@
     event.preventDefault();
     const nextConfig = {...config, ...Object.fromEntries(new FormData(event.currentTarget))};
     nextConfig.folder = nextConfig.folder.trim();
+    actionVersion++;
     busy = true;
     render();
     try {
-      const result = await api("configure", {host: nextConfig.host});
+      const result = await api("configure", {host: nextConfig.host, folder: nextConfig.folder});
       config = nextConfig;
+      staticId = result.staticId || null;
+      staticOptical = result.staticOptical;
       forceStream = result.stream || forceStream;
       write("config", config);
       $("settings-dialog").close();
       message("Setup saved. Confirm the active Nexus System and arm capture before starting.");
     } catch (error) {
-      message(error.message, true);
+      $("folder-picker-status").textContent = error.message;
     } finally {
       busy = false;
       render();
@@ -597,11 +693,18 @@
     }
   });
   $("next").addEventListener("click", () => {
-    const index = (state.order.indexOf(state.task) + 1) % state.order.length;
+    const index = showingStatic ? state.order.indexOf(state.task) : (state.order.indexOf(state.task) + 1) % state.order.length;
     selectTask(state.order[index]);
   });
-  $("start").addEventListener("click", start);
+  $("start").addEventListener("click", () => start());
   $("stop").addEventListener("click", stop);
+  $("static-trial").addEventListener("click", () => {
+    if (active === staticTrial) return stop();
+    if (!staticId) return start(true);
+    showingStatic = true;
+    message("");
+    render();
+  });
   $("new-session").addEventListener("click", () => {
     if (live || Object.keys(state.results).length) {
       $("session-confirm").returnValue = "cancel";
@@ -612,9 +715,13 @@
     if ($("session-confirm").returnValue === "new") reset();
   });
   function reset() {
+    actionVersion++;
     const ignored = state.lastId || state.ignored;
     state = newSession();
     state.ignored = ignored;
+    staticId = null;
+    staticOptical = false;
+    showingStatic = false;
     persist();
     message(live ? "Select the new participant session folder in Nexus setup." : "");
     if (live) {
@@ -629,7 +736,7 @@
     busy = false;
     render();
   });
-  if (live) setInterval(() => sync(), 500);
+  if (live) setInterval(() => { if (!busy) sync(); }, 500);
 })();
 </script>
 </body>

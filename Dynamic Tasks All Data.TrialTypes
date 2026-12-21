@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<TrialTypes>
+  <AutoIncrement Enabled="0"/>
+  <PermitOverwrite Enabled="0"/>
+  <RecordX2D Enabled="1"/>
+  <RecordDV Enabled="1"/>
+  <RecordX1D Enabled="1"/>
+  <StartOnRemoteTrigger Enabled="0"/>
+  <StartOnTimecode Enabled="0" TimecodeValue="0 0 0 0 0 0 4294967295 65535"/>
+  <StopOnTimecode Enabled="0" TimecodeValue="0 0 0 0 0 0 4294967295 65535"/>
+  <StartOnLabeling Enabled="0" LabelingFractionValue="0.9"/>
+  <StopOnLabeling Enabled="0" LabelingFractionValue="0.65"/>
+  <StopAfterFixedCaptureDuration Enabled="0" DurationValue="2"/>
+  <StartBeforeTrigger Enabled="0" DurationValue="0"/>
+  <BroadcastStartStop Enabled="1" BroadcastAddress="0.0.0.0" BroadcastMode="1" BroadcastPort="30"/>
+  <PostCapturePipeline Enabled="0" PipelineValue=""/>
+</TrialTypes>

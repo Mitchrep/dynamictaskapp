@@ -5,8 +5,15 @@ from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
-from metrics import FeedbackError, G, feedback
-from nexus_app import NexusSession, hop_uncertainty_options, send_trigger
+from metrics import COD_TASKS, FeedbackError, G, feedback, static_body_mass
+from nexus_app import (
+    NexusSession,
+    force_options,
+    hop_uncertainty_options,
+    nexus_plate_id_for_datastream_index,
+    resolve_trigger_address,
+    send_trigger,
+)
 
 
 class MetricsTests(unittest.TestCase):
@@ -30,6 +37,26 @@ class MetricsTests(unittest.TestCase):
         values = feedback("jumpcut90", {1: vectors}, self.hz, self.settings(heading=90))
         self.assertAlmostEqual(values["impulse"], -50, delta=0.1)
         self.assertAlmostEqual(values["gct"], 200, delta=0.5)
+
+    def test_both_cod_tasks_use_physical_fp3_and_the_45_degree_heading(self):
+        off = (0.25, (0, 0, 0))
+        vectors = self.trace(off, (0.2, (100, 100, 900)), off)
+        for task in COD_TASKS:
+            with self.subTest(task=task):
+                settings = force_options(task, {"cutHeading": 90, "cutPlate": 2})
+                self.assertEqual((settings["plate"], settings["heading"]), (3, 45))
+                values = feedback(task, {1: [(0, 0, 0)], 3: vectors}, self.hz, settings)
+                self.assertAlmostEqual(values["impulse"], 20 * 2 ** 0.5, delta=0.1)
+        jump_cut = force_options("jumpcut90", {"codHeading": 45})
+        self.assertEqual(jump_cut["heading"], 90)
+        self.assertAlmostEqual(feedback("jumpcut90", {3: vectors}, self.hz, jump_cut)["impulse"], 20, delta=0.1)
+
+    def test_mass_sums_quiet_weight_on_fp3_and_fp4(self):
+        self.assertAlmostEqual(static_body_mass(self.trace((0.5, (0, 0, 30 * G))), self.trace((0.5, (0, 0, 43 * G))), self.hz), 73)
+        with self.assertRaises(FeedbackError):
+            static_body_mass(self.trace((0.5, (0, 0, 0))), self.trace((0.5, (0, 0, 0))), self.hz)
+        with self.assertRaises(FeedbackError):
+            static_body_mass(self.trace((0.25, (0, 0, 73 * G)), (0.25, (0, 0, 40 * G))), self.trace((0.5, (0, 0, 0))), self.hz)
 
     def test_hop_uses_quiet_start_and_requires_landing(self):
         quiet = (0.5, (4, 0, G * 70))
@@ -101,19 +128,86 @@ class CaptureTests(unittest.TestCase):
         self.assertNotEqual(a.find("PacketID").get("VALUE"), b.find("PacketID").get("VALUE"))
         factory.assert_called_with(socket.AF_INET, socket.SOCK_DGRAM)
 
+    @patch("nexus_app.ForceStream")
+    @patch("nexus_app.local_udp_listener_addresses", return_value=["127.0.0.1"])
     @patch("nexus_app.send_trigger")
-    def test_capture_only_persists_file_check_and_refuses_duplicate(self, trigger):
+    def test_static_save_unlocks_only_the_current_session(self, trigger, _listeners, stream_factory):
+        session = NexusSession()
+        stream = stream_factory.return_value
+        hz = 2000
+        stream.begin_capture.return_value = hz
+        stream.end_capture.return_value = ({3: [(0, 0, 30 * G)] * hz, 4: [(0, 0, 40 * G)] * hz}, hz, "")
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
+            config = {"folder": folder}
+            cut = {"task": "anticipatedCODR", "rep": 1, "config": config}
+            static = {"task": "static01", "config": config}
+            with self.assertRaisesRegex(ValueError, "Record and save static01"):
+                session.start(cut)
+            trigger.assert_not_called()
+
+            self.assertEqual(session.start(static)["trial"], "static01")
+            self.assertEqual(session.status(folder)["active"], "static01")
+            Path(folder, "static01.x1d").write_bytes(b"Synthetic device data")
+            self.assertIsNone(session.status(folder)["staticId"])
+            static_result = session.stop()
+            self.assertTrue(static_result["saved"])
+            self.assertAlmostEqual(static_result["values"]["mass"], 70)
+            self.assertFalse(static_result["staticOptical"])
+            self.assertEqual(NexusSession().status(folder)["staticId"], static_result["staticId"])
+            self.assertEqual(session.start(static)["staticId"], static_result["staticId"])
+            self.assertIsNone(session.status(other)["staticId"])
+            with self.assertRaisesRegex(ValueError, "Record and save static01"):
+                session.start({**cut, "config": {"folder": other}})
+
+            started = session.start(cut)
+            self.assertEqual(started["trial"], "anticipatedCODR_01")
+            stream.wait_ready.assert_called_once_with({3})
+            stream.begin_capture.assert_called_with({3})
+            vectors = [(0, 0, 0)] * 500 + [(100, 100, 900)] * 400 + [(0, 0, 0)] * 500
+            stream.end_capture.return_value = ({3: vectors}, hz, "")
+            Path(folder, "anticipatedCODR_01.x2d").write_bytes(b"Synthetic optical data")
+            cut_result = session.stop()
+            self.assertTrue(cut_result["saved"])
+            self.assertAlmostEqual(cut_result["values"]["impulse"], 20 * 2 ** 0.5, delta=0.1)
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                session.start(cut)
+        self.assertEqual([call.args[:2] for call in trigger.call_args_list], [
+            ("Start", "static01"), ("Stop", "static01"),
+            ("Start", "anticipatedCODR_01"), ("Stop", "anticipatedCODR_01"),
+        ])
+        self.assertIsNone(trigger.call_args_list[0].args[-1])
+
+    @patch("nexus_app.ForceStream")
+    @patch("nexus_app.send_trigger")
+    def test_incomplete_static_cannot_unlock_tasks_or_be_overwritten(self, trigger, _stream):
         session = NexusSession()
         with tempfile.TemporaryDirectory() as folder:
-            settings = {"task": "anticipatedCODR", "rep": 1, "config": {"folder": folder}}
-            expected = session.start(settings)["trial"]
-            self.assertEqual(session.status()["active"], "anticipatedCODR_01")
-            Path(folder, expected + ".x2d").write_bytes(b"Synthetic capture")
-            self.assertTrue(session.stop()["saved"])
-            self.assertIsNone(session.status()["active"])
-            with self.assertRaisesRegex(ValueError, "already exists"):
-                session.start(settings)
-        self.assertEqual([call.args[0] for call in trigger.call_args_list], ["Start", "Stop"])
+            Path(folder, "static01.x2d").write_bytes(b"Optical data only")
+            Path(folder, "static01.x1d").touch()
+            self.assertIsNone(session.status(folder)["staticId"])
+            config = {"folder": folder}
+            with self.assertRaisesRegex(ValueError, "Incomplete static01"):
+                session.start({"task": "static01", "config": config})
+            with self.assertRaisesRegex(ValueError, "Record and save static01"):
+                session.start({"task": "unanticipatedCODR", "rep": 1, "config": config})
+        trigger.assert_not_called()
+
+
+class NexusMappingTests(unittest.TestCase):
+    def test_datastream_indices_map_to_nexus_physical_plate_labels(self):
+        self.assertEqual([nexus_plate_id_for_datastream_index(index) for index in range(4)], [4, 3, 1, 2])
+        self.assertEqual(nexus_plate_id_for_datastream_index(4), 5)
+
+    def test_loopback_routes_to_nexus_bound_local_interface(self):
+        with patch("nexus_app.local_udp_listener_addresses", return_value=["192.168.10.1"]):
+            address, note = resolve_trigger_address("127.0.0.1", 30)
+        self.assertEqual(address, "192.168.10.1")
+        self.assertIn("instead of loopback", note)
+
+    def test_loopback_fails_clearly_when_nexus_is_not_listening(self):
+        with patch("nexus_app.local_udp_listener_addresses", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "No local Nexus UDP receiver"):
+                resolve_trigger_address("127.0.0.1", 30)
 
 
 if __name__ == "__main__":

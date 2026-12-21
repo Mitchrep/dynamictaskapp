@@ -8,6 +8,8 @@ from typing import NamedTuple
 G = 9.80665
 MIN_CONTACT = 0.050
 MIN_FLIGHT = 0.120
+COD_TASKS = {"anticipatedCODR", "unanticipatedCODR"}
+CUT_TASKS = {"jumpcut90"} | COD_TASKS
 
 
 class FeedbackError(ValueError):
@@ -61,6 +63,26 @@ def integrate(values, hz, start, end):
     return total
 
 
+def is_quiet_standing(vectors, baseline):
+    tolerance = max(15.0, 0.03 * baseline[2])
+    return all(max(abs(sample - average) for sample, average in zip(vector, baseline)) <= tolerance
+               for vector in vectors)
+
+
+def static_body_mass(fp3, fp4, hz):
+    """Estimate mass from the final 0.4 seconds of combined FP3 and FP4 loading."""
+    quiet = ceil(0.40 * hz)
+    if len(fp3) != len(fp4) or len(fp3) < quiet:
+        raise FeedbackError("Record at least 0.4 s of quiet standing on FP3 and FP4 to estimate body mass.")
+    window = [tuple(a + b for a, b in zip(left, right))
+              for left, right in zip(fp3[-quiet:], fp4[-quiet:])]
+    baseline = tuple(map(mean, zip(*window)))
+    mass = baseline[2] / G
+    if not 15 <= mass <= 300 or not is_quiet_standing(window, baseline):
+        raise FeedbackError("Body mass needs quiet standing with one foot on each of FP3 and FP4 until Stop.")
+    return mass
+
+
 def feedback(task, samples, hz, settings):
     if not samples:
         raise FeedbackError("No force samples were recorded.")
@@ -79,7 +101,7 @@ def feedback(task, samples, hz, settings):
                 return {"height": 100 * G * flight ** 2 / 8, "flight": 1000 * flight}
         raise FeedbackError("Need the drop contact, rebound takeoff and landing on the selected plate.")
 
-    if task == "jumpcut90":
+    if task in CUT_TASKS:
         for plant, air in zip(contacts, contacts[1:]):
             if (plant.contact and plant.start > 0 and plant.end - plant.start >= MIN_CONTACT
                     and not air.contact):
@@ -98,9 +120,7 @@ def forward_hop(launch, landing, vertical, contacts, hz, settings):
     bx, by, weight = map(mean, zip(*launch[:quiet]))
     if min(vertical[:quiet]) < settings["threshold"] or weight < 100:
         raise FeedbackError("The first 0.4 s must contain full bodyweight on the takeoff plate.")
-    tolerance = max(15.0, 0.03 * weight)
-    if any(max(abs(x - bx), abs(y - by), abs(z - weight)) > tolerance
-           for x, y, z in launch[:quiet]):
+    if not is_quiet_standing(launch[:quiet], (bx, by, weight)):
         raise FeedbackError("The athlete moved during the 0.4 s standing baseline.")
     air = next((phase for phase in contacts[1:]
                 if not phase.contact and phase.end - phase.start >= MIN_FLIGHT), None)

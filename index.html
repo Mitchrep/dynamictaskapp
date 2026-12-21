@@ -196,7 +196,7 @@
         <label>Jump-cut force plate #<input name="cutPlate" type="number" min="1" required disabled></label>
         <label>Hop takeoff force plate #<input name="hopPlate" type="number" min="1" required disabled></label>
         <label>Hop landing force plate #<input name="hopLanding" type="number" min="1" disabled></label>
-        <label>Hop heading (° from global +X)<input name="hopHeading" type="number" step="any" required></label>
+        <label>Fallback hop heading (° from global +X)<input name="hopHeading" type="number" step="any" required readonly><small class="muted">The trial direction is calculated from the FP1 and FP3 positions saved by Nexus.</small></label>
         <label>Jump-cut exit heading (° from global +X)<input name="cutHeading" type="number" step="any" required></label>
         <label>Anticipated and unanticipated cut heading (° from global +X)<input name="codHeading" type="number" step="any" required></label>
         <label>Contact threshold (N)<input name="threshold" type="number" min="5" max="100" step="any" required></label>
@@ -295,9 +295,10 @@
   }
   let state = read(mode, null) || newSession();
   let config = {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
-    dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3, hopHeading: 0, cutHeading: 90, codHeading: 45, threshold: 20, mass: "",
+    dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3, hopHeading: -90, cutHeading: 90, codHeading: 45, threshold: 20, mass: "",
     hopForceProfile: "unknown", hopSource: "unknown", hopNativeHz: "", ...read("config", {})};
   Object.assign(config, {dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3});
+  if (Number(config.hopHeading) === 0) config.hopHeading = -90;
   write("config", config);
   let active = null;
   let busy = live;

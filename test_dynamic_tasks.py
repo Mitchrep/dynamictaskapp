@@ -10,6 +10,7 @@ from nexus_app import (
     NexusSession,
     force_options,
     hop_uncertainty_options,
+    nexus_plate_heading,
     nexus_plate_id_for_datastream_index,
     resolve_trigger_address,
     send_trigger,
@@ -81,7 +82,7 @@ class MetricsTests(unittest.TestCase):
 
     def test_forward_hop_uses_fp1_takeoff_and_fp3_landing(self):
         quiet = (0.5, (4, 0, G * 70))
-        push = (0.2, (704, 0, 950))
+        push = (0.2, (0, -700, 950))
         air = (0.4, (0, 0, 0))
         landing = self.trace((1.1, (0, 0, 0)), (0.2, (0, 0, 900)))
         settings = force_options("fwdhop", {})
@@ -89,6 +90,10 @@ class MetricsTests(unittest.TestCase):
         values = feedback("fwdhop", {1: self.trace(quiet, push, air, (0.2, (0, 0, 0))), 3: landing},
                           self.hz, settings)
         self.assertAlmostEqual(values["distance"], 80, delta=0.2)
+
+    def test_forward_hop_fallback_heading_points_from_fp1_to_fp3(self):
+        settings = force_options("fwdhop", {})
+        self.assertEqual(settings["heading"], -90)
 
     def test_hop_hardware_settings_widen_range_without_moving_estimate(self):
         vectors = self.trace((0.5, (0, 0, G * 70)), (0.2, (700, 0, 950)),
@@ -252,6 +257,18 @@ class CaptureTests(unittest.TestCase):
 class NexusMappingTests(unittest.TestCase):
     def test_datastream_indices_map_to_nexus_physical_plate_labels(self):
         self.assertEqual([nexus_plate_id_for_datastream_index(index) for index in range(4)], [4, 3, 1, 2])
+
+    def test_hop_heading_uses_nexus_fp1_to_fp3_positions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = ET.Element("System")
+            for user_id, x, y in ((0, -0.3, 2.252), (1, -0.3, 1.351),
+                                  (2, -0.3, 0.45), (3, 0.3, 0.45)):
+                item = ET.SubElement(root, "ParamList")
+                for name, value in (("UserID", user_id), ("DeviceCategory", "Force Plate"),
+                                    ("StandardPosition_X", x), ("StandardPosition_Y", y)):
+                    ET.SubElement(item, "Param", name=name, value=str(value))
+            ET.ElementTree(root).write(Path(folder) / "static01.system")
+            self.assertAlmostEqual(nexus_plate_heading(folder, 1, 3), -90)
         self.assertEqual(nexus_plate_id_for_datastream_index(4), 5)
 
     def test_loopback_routes_to_nexus_bound_local_interface(self):

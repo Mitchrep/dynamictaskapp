@@ -34,6 +34,7 @@ MAX_FORCE_SECONDS = 120
 DEFAULT_DATASTREAM_HOST = "localhost:801"
 DATASTREAM_SUCCESS = 2
 DATASTREAM_NO_FRAME = 10
+DATASTREAM_CLIENT_PULL = 0
 DATASTREAM_FRAME_TIMEOUT = 2.0
 TRIGGER_BROADCAST_ADDRESS = "255.255.255.255"
 TRIGGER_SOURCE_PORT = 31
@@ -45,6 +46,36 @@ NEXUS_PLATE_BY_DATASTREAM_INDEX = {0: 4, 1: 3, 2: 1, 3: 2}
 def nexus_plate_id_for_datastream_index(index):
     index = int(index)
     return NEXUS_PLATE_BY_DATASTREAM_INDEX.get(index, index + 1)
+
+
+def nexus_plate_heading(folder, start_plate, target_plate):
+    """Find the global direction between Nexus FP labels in the saved system setup."""
+    system_file = Path(folder) / f"{STATIC_TRIAL}.system"
+    try:
+        root = ET.parse(system_file).getroot()
+    except (OSError, ET.ParseError):
+        return None
+
+    positions = {}
+    for item in root.iter("ParamList"):
+        params = {child.attrib.get("name"): child.attrib.get("value")
+                  for child in item if child.tag == "Param"}
+        if params.get("DeviceCategory") != "Force Plate":
+            continue
+        try:
+            # Nexus stores the four force plate UserIDs as zero-based labels.
+            plate = int(params["UserID"]) + 1
+            positions[plate] = (float(params["StandardPosition_X"]),
+                                float(params["StandardPosition_Y"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if start_plate not in positions or target_plate not in positions:
+        return None
+    dx = positions[target_plate][0] - positions[start_plate][0]
+    dy = positions[target_plate][1] - positions[start_plate][1]
+    if math.hypot(dx, dy) < 1e-6:
+        return None
+    return math.degrees(math.atan2(dy, dx))
 
 
 def local_udp_listener_addresses(port):
@@ -259,7 +290,9 @@ class ViconNativeClient:
             self.close()
             raise FeedbackError(f"Could not connect to Vicon DataStream at {host}. Check Nexus is in Live mode.")
         self._check(self.library.Client_EnableDeviceData(self.client), "Enable Nexus device data")
-        self._check(self.library.Client_SetStreamMode(self.client, 2), "Set Vicon server-push mode")
+        # Pull one fresh frame at a time to avoid a ServerPush backlog while force samples are decoded.
+        self._check(self.library.Client_SetStreamMode(self.client, DATASTREAM_CLIENT_PULL),
+                    "Set Vicon client-pull mode")
 
     def _bind(self):
         lib = self.library
@@ -306,13 +339,13 @@ class ViconNativeClient:
             if result == DATASTREAM_SUCCESS:
                 break
             if result == DATASTREAM_NO_FRAME:
-                # Server-push can briefly have no new camera frame ready. Keep this
-                # client subscribed for short gaps, then reconnect if Nexus stays idle.
+                # ClientPull can return between camera ticks. Keep the subscription
+                # through short gaps, then reconnect if Nexus stays idle.
                 if no_frame_since is None:
                     no_frame_since = time.monotonic()
                 elif time.monotonic() - no_frame_since >= DATASTREAM_FRAME_TIMEOUT:
                     raise FeedbackError("No new Vicon DataStream frame arrived within 2 seconds.")
-                time.sleep(0.005)
+                time.sleep(0.001)
                 continue
             raise FeedbackError(f"Vicon DataStream could not read a live frame (result {result}).")
         frame = _COutputFrameNumber()
@@ -520,7 +553,11 @@ class ForceStream:
         if capture["error"]:
             return
         if capture["previous_frame"] is not None and frame != capture["previous_frame"] + 1:
-            capture["error"] = "DataStream dropped frames during the rep."
+            previous = capture["previous_frame"]
+            if frame <= previous:
+                capture["error"] = f"DataStream returned out-of-order frame {frame} after {previous}."
+            else:
+                capture["error"] = f"DataStream dropped {frame - previous - 1} frame(s) during the rep (frame gap {previous} to {frame})."
             return
         capture["previous_frame"] = frame
         selected = {str(plate) for plate in capture["plates"]}
@@ -740,7 +777,7 @@ def force_options(task, config):
     threshold = float(config.get("threshold", 20))
     heading = 0.0
     if task == "fwdhop":
-        heading = float(config.get("hopHeading", 0))
+        heading = float(config.get("hopHeading", -90))
     elif task in COD_TASKS:
         heading = float(config.get("codHeading", 45))
     elif task in CUT_TASKS:
@@ -829,6 +866,12 @@ class NexusSession:
                 f"Sending the Nexus trigger by UDP broadcast and directly to {', '.join(addresses)}."
             )
             options = force_options(task, config)
+            if task == "fwdhop":
+                # Use the saved Nexus geometry for this participant/session so
+                # projection follows the actual FP1-to-FP3 hop direction.
+                geometry_heading = nexus_plate_heading(folder, 1, 3)
+                if geometry_heading is not None:
+                    options["heading"] = geometry_heading
             hz = None
             force_warning = ""
             self.force_stream.configure(config.get("host") or DEFAULT_DATASTREAM_HOST)

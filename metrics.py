@@ -8,6 +8,7 @@ from typing import NamedTuple
 G = 9.80665
 MIN_CONTACT = 0.050
 MIN_FLIGHT = 0.120
+STATIC_MASS_WINDOW = 1.0
 COD_TASKS = {"anticipatedCODR", "unanticipatedCODR"}
 CUT_TASKS = {"jumpcut90"} | COD_TASKS
 
@@ -70,16 +71,16 @@ def is_quiet_standing(vectors, baseline):
 
 
 def static_body_mass(fp3, fp4, hz):
-    """Estimate mass from the final 0.4 seconds of combined FP3 and FP4 loading."""
-    quiet = ceil(0.40 * hz)
+    """Estimate mass from the final 1.0 seconds of quiet FP3 and FP4 loading."""
+    quiet = ceil(STATIC_MASS_WINDOW * hz)
     if len(fp3) != len(fp4) or len(fp3) < quiet:
-        raise FeedbackError("Record at least 0.4 s of quiet standing on FP3 and FP4 to estimate body mass.")
+        raise FeedbackError("Record at least 1.0 s of quiet standing on FP3 and FP4 to estimate body mass.")
     window = [tuple(a + b for a, b in zip(left, right))
               for left, right in zip(fp3[-quiet:], fp4[-quiet:])]
     baseline = tuple(map(mean, zip(*window)))
     mass = baseline[2] / G
     if not 15 <= mass <= 300 or not is_quiet_standing(window, baseline):
-        raise FeedbackError("Body mass needs quiet standing with one foot on each of FP3 and FP4 until Stop.")
+        raise FeedbackError("Body mass needs at least 1.0 s of quiet standing with one foot on each of FP3 and FP4 before Stop.")
     return mass
 
 
@@ -106,7 +107,10 @@ def feedback(task, samples, hz, settings):
             if (plant.contact and plant.start > 0 and plant.end - plant.start >= MIN_CONTACT
                     and not air.contact):
                 shear = project(takeoff_vectors, settings["heading"])
-                return {"impulse": integrate(shear, hz, plant.start, plant.end),
+                impulse = integrate(shear, hz, plant.start, plant.end)
+                if task in COD_TASKS:
+                    impulse = abs(impulse)
+                return {"impulse": impulse,
                         "gct": 1000 * (plant.end - plant.start)}
         raise FeedbackError("Need a complete plant and push-off on the cut plate.")
 

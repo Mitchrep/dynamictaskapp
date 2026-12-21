@@ -68,6 +68,12 @@
   .dta .measure { font-weight: 650; font-variant-numeric: tabular-nums; display: flex; gap: 2px 5px; align-items: baseline; flex-wrap: wrap; }
   .dta .measure b { font-size: clamp(24px, 6vw, 66px); line-height: 1.12; font-weight: 660; letter-spacing: -.045em; white-space: nowrap; }
   .dta .measure span { font-size: clamp(11px, 2vw, 17px); white-space: nowrap; }
+  .dta .measure .trend { font-size: clamp(22px, 4vw, 42px); font-weight: 850; line-height: 1; }
+  .dta .trend.good { color: #37c978; }
+  .dta .metric:first-child .trend.good { color: #14532d; }
+  .dta .trend.bad { color: #ff7164; }
+  .dta .metric:first-child .trend.bad { color: #a51d1d; }
+  .dta .trend.neutral { color: var(--quiet); }
   .dta .delta { font-size: 11px; margin-top: 2px; }
   .dta .hop-change { font-size: 13px; font-weight: 650; margin-top: 5px; }
   .dta .feedback-note { font-size: 13px; color: #d3e3d9; margin-top: auto; padding-top: 10px; }
@@ -142,6 +148,7 @@
       </section>
       <div class="controls">
         <button class="control primary" id="start" aria-describedby="static-requirement" disabled>Start trial</button>
+        <button class="control" id="retry" hidden disabled>Retry this rep</button>
         <button class="control" id="stop" disabled>Stop trial</button>
         <button class="control next" id="next">Next condition →</button>
       </div>
@@ -184,7 +191,7 @@
         <label>Jump-cut exit heading (° from global +X)<input name="cutHeading" type="number" step="any" required></label>
         <label>Anticipated and unanticipated cut heading (° from global +X)<input name="codHeading" type="number" step="any" required></label>
         <label>Contact threshold (N)<input name="threshold" type="number" min="5" max="100" step="any" required></label>
-        <label>Body mass (kg)<input name="mass" type="number" min="15" max="300" step="any" placeholder="Estimate from quiet standing"></label>
+        <label>Body mass (kg)<input name="mass" type="number" min="15" max="300" step="any" placeholder="Estimate from quiet standing"><small class="muted">Auto-filled from 1 second of quiet standing on FP3 and FP4 in static01.</small></label>
       </div>
       <details>
         <summary>Forward hop uncertainty</summary>
@@ -218,7 +225,9 @@
   const root = document.getElementById("strength-acl-console");
   const $ = id => root.querySelector("#" + id);
   const staticTrial = "static01";
-  const cutImpulse = ["impulse", "Cutting impulse · FP3", "N·s", 1];
+  const isStaticTrialName = trial => trial === staticTrial || trial?.startsWith(staticTrial + "_retry");
+  const cutImpulse = ["impulse", "Cutting impulse magnitude · FP3", "N·s", 1];
+  const cutMetrics = [cutImpulse, ["gct", "Ground contact time · FP3", "ms", 0]];
   const tasks = {
     sldj: { title: "Single-leg drop vertical jump", note: "Rebound and land on the selected plate.",
       metrics: [["height", "Jump height", "cm", 1], ["flight", "Flight time", "ms", 0]] },
@@ -226,8 +235,8 @@
       metrics: [["distance", "Estimated hop distance", "cm", 1], ["flight", "Flight time", "ms", 0]] },
     jumpcut90: { title: "Jump to cut 90°", note: "Cue: fast and hard off the plate.",
       metrics: [["impulse", "Lateral impulse", "N·s", 1], ["gct", "Ground contact time", "ms", 0]] },
-    anticipatedCODR: { title: "Anticipated right cut", metrics: [cutImpulse] },
-    unanticipatedCODR: { title: "Unanticipated cut", metrics: [cutImpulse] }
+    anticipatedCODR: { title: "Anticipated right cut", metrics: cutMetrics },
+    unanticipatedCODR: { title: "Unanticipated cut", metrics: cutMetrics }
   };
   const pad = number => String(number).padStart(2, "0");
   const trialId = (task, rep) => task + "_" + pad(rep);
@@ -240,8 +249,10 @@
     })),
     jumpcut90: [{impulse: 46.8, gct: 231}, {impulse: 49.6, gct: 218},
                 {impulse: 48.2, gct: 223}, {impulse: 50.1, gct: 216}],
-    anticipatedCODR: [44.2, 48.6, 47.1, 49.2].map(impulse => ({impulse})),
-    unanticipatedCODR: [39.8, 43.9, 45.2, 44.6].map(impulse => ({impulse}))
+    anticipatedCODR: [[44.2, 238], [48.6, 224], [47.1, 231], [49.2, 217]]
+      .map(([impulse, gct]) => ({impulse, gct})),
+    unanticipatedCODR: [[39.8, 272], [43.9, 255], [45.2, 241], [44.6, 249]]
+      .map(([impulse, gct]) => ({impulse, gct}))
   };
   /* LIVE API START */
   const live = location.protocol === "http:" && ["127.0.0.1", "localhost"].includes(location.hostname) && !location.search.includes("demo");
@@ -292,8 +303,33 @@
     $("message").textContent = text;
     $("message").classList.toggle("error", error);
   }
+  function usableResult(task, result) {
+    const required = tasks[task]?.metrics;
+    return Boolean(result?.saved && required && required.every(([metric]) => Number.isFinite(result.values?.[metric])));
+  }
   function firstOpen(task) {
-    return reps.find(rep => !state.results[trialId(task, rep)]?.saved) || 4;
+    return reps.find(rep => !usableResult(task, state.results[trialId(task, rep)])) || 4;
+  }
+  function applyStaticMass(mass) {
+    const valid = Number.isFinite(mass) && mass >= 15 && mass <= 300;
+    config = {...config, mass: valid ? String(Number(mass.toFixed(1))) : ""};
+    write("config", config);
+    const field = $("settings-form").elements.namedItem("mass");
+    if (field) field.value = config.mass;
+  }
+  function fillStaticMass() {
+    const measurement = state.staticMeasurement;
+    if (staticId && measurement?.fileId === staticId
+        && measurement.folder === (live ? config.folder : "")
+        && measurement.quietSeconds >= 1 && Number.isFinite(measurement.mass)) {
+      applyStaticMass(measurement.mass);
+    }
+  }
+  function hasVerifiedStaticMass() {
+    const measurement = state.staticMeasurement;
+    return Boolean(staticId && measurement?.fileId === staticId
+      && measurement.folder === (live ? config.folder : "")
+      && measurement.quietSeconds >= 1 && Number.isFinite(measurement.mass));
   }
   function selectTask(task) {
     showingStatic = false;
@@ -344,10 +380,11 @@
     const [key, rep] = [state.task, state.rep];
     const task = tasks[key];
     const trial = trialId(key, rep);
-    const staticActive = active === staticTrial;
+    const staticActive = isStaticTrialName(active);
     const staticView = showingStatic || staticActive;
     const locked = busy || Boolean(active);
-    const done = Object.values(state.results).filter(result => result.saved).length;
+    const done = Object.entries(state.results).filter(([id, result]) =>
+      usableResult(id.split("_")[0], result)).length;
     $("capture-status").textContent = live
       ? (active ? "Start sent to Nexus" : connected ? "Live · " + forceStream.plates.length + " plates" :
         forceStream.state === "no-force-data" ? "Nexus live · no force samples" : "Waiting for Nexus force data")
@@ -404,7 +441,7 @@
     $("task-title").textContent = staticView ? "Static trial" : task.title;
     $("trial-id").textContent = staticView ? staticTrial : trial;
     $("tasks").innerHTML = state.order.map((id, index) => {
-      const count = reps.filter(n => state.results[trialId(id, n)]?.saved).length;
+      const count = reps.filter(n => usableResult(id, state.results[trialId(id, n)])).length;
       return '<li><button class="task" data-task="' + id + '" aria-current="' + (!staticView && id === key) + '"' +
         (locked ? ' disabled' : '') + '><span class="order">' + pad(index + 1) +
         '</span><span><strong>' + tasks[id].title + '</strong><small>' + count +
@@ -413,7 +450,7 @@
     $("reps").hidden = staticView;
     $("reps").innerHTML = reps.map(n => {
       const result = state.results[trialId(key, n)];
-      const label = result?.saved ? "Recorded" : result ? "Verify in Nexus" : "";
+      const label = usableResult(key, result) ? "Recorded" : result ? "Retry available" : "";
       const status = [n === 1 ? "Calibration" : "", label].filter(Boolean).join(" · ");
       return '<button class="rep" data-rep="' + n + '" aria-pressed="' + (n === rep) + '"' +
         (locked ? ' disabled' : '') + '><strong>' + pad(n) + '</strong><small>' + status + '</small></button>';
@@ -422,7 +459,13 @@
     $("progress-bar").value = done;
     $("static-requirement").hidden = staticView || Boolean(staticId);
     $("start").hidden = staticView;
-    $("start").disabled = locked || !staticId || (live && !connected) || Boolean(state.results[trial]?.saved);
+    const repResult = state.results[trial];
+    $("start").disabled = locked || !staticId || (live && !connected) || Boolean(repResult);
+    const retryStaticAvailable = staticView && !staticActive && Boolean(staticId) && !hasVerifiedStaticMass();
+    const retryRepAvailable = !staticView && Boolean(repResult) && !usableResult(key, repResult);
+    $("retry").hidden = !retryStaticAvailable && !retryRepAvailable;
+    $("retry").textContent = staticView ? "Repeat static trial" : "Retry this rep";
+    $("retry").disabled = locked || !staticId || (live && !connected);
     $("stop").disabled = busy || !active;
     $("stop").classList.toggle("stop", Boolean(active));
     $("stop").textContent = staticView ? "Stop static trial" : "Stop trial";
@@ -432,7 +475,7 @@
     $("feedback-title").textContent = staticView ? "Static capture" : "Rep feedback";
     if (staticView) {
       const measurement = state.staticMeasurement;
-      const verified = staticId && measurement?.plates === 34 && measurement.fileId === staticId && measurement.folder === (live ? config.folder : "");
+      const verified = hasVerifiedStaticMass() && measurement?.plates === 34;
       const mass = verified ? measurement.mass : null;
       $("feedback-rep").textContent = "";
       $("metrics").hidden = !Number.isFinite(mass);
@@ -440,11 +483,13 @@
         ? '<article class="metric"><h3>Body mass · FP3 + FP4</h3><div class="measure"><b>' +
           mass.toFixed(1) + '</b><span>kg</span></div></article>' : "";
       let note = "Use Static trial to record static01.";
-      if (staticActive) note = "Stand still with one foot on FP3 and one on FP4. Use Stop static trial to save.";
-      else if (staticId) {
+      if (staticActive) note = "Stand still with one foot on FP3 and one on FP4 for at least 1 second before using Stop static trial.";
+      else if (staticId && Number.isFinite(mass)) {
         note = !live ? "Simulated static01 saved." : staticOptical
-          ? "Nexus saved the optical marker and device files for static01."
-          : "Nexus saved the device file for static01. Check the optical marker file in Nexus.";
+          ? "Nexus saved static01 with optical marker and device data. The combined FP3 and FP4 mass was filled into Nexus setup from 1 second of quiet standing."
+          : "Nexus saved the device file for static01. Check the optical marker file in Nexus. The combined FP3 and FP4 mass was filled into Nexus setup from 1 second of quiet standing.";
+      } else if (staticId) {
+        note = "static01 is saved, but no body mass verified from 1 second of quiet standing is available. Use Repeat static trial to capture a fresh quiet-standing window; Nexus keeps the repeat as static01_retryNN.";
       }
       $("feedback-note").textContent = [note, verified && measurement.warning].filter(Boolean).join(" ");
       return;
@@ -453,53 +498,90 @@
     const selected = state.results[trial] ? trial : state.last[key];
     const result = state.results[selected];
     const previous = result && state.results[result.previous];
+    const hasPrevious = usableResult(key, previous);
+    const isCOD = key === "anticipatedCODR" || key === "unanticipatedCODR";
     $("feedback-rep").textContent = selected ? selected + (result?.hz ? " · " + result.hz.toFixed(0) + " Hz" : "") : "";
     $("metrics").hidden = !task.metrics.length;
     $("metrics").innerHTML = task.metrics.map(([metric, title, unit, digits]) => {
-      const value = result?.values?.[metric];
-      const prior = previous?.values?.[metric];
+      const rawValue = result?.values?.[metric];
+      const rawPrior = previous?.values?.[metric];
+      const value = isCOD && metric === "impulse" && Number.isFinite(rawValue) ? Math.abs(rawValue) : rawValue;
+      const prior = isCOD && metric === "impulse" && Number.isFinite(rawPrior) ? Math.abs(rawPrior) : rawPrior;
       const difference = Number.isFinite(prior) && Number.isFinite(value) ? value - prior : null;
+      const lowerIsBetter = metric === "gct";
+      const better = Number.isFinite(difference) && (lowerIsBetter ? difference < 0 : difference > 0);
+      const same = Number.isFinite(difference) && difference === 0;
+      const arrow = !Number.isFinite(difference) ? "" : same ? "→" : lowerIsBetter
+        ? better ? "↓" : "↑" : better ? "↑" : "↓";
+      const trend = arrow
+        ? '<span class="trend ' + (same ? "neutral" : better ? "good" : "bad") + '" aria-label="' +
+          (same ? "Same as" : better ? "Better than" : "Worse than") + ' previous rep" title="' +
+          (same ? "Same as" : better ? "Better than" : "Worse than") + ' previous rep">' + arrow + '</span>' : "";
       const delta = task === tasks.jumpcut90 && difference !== null
         ? (difference > 0 ? "+" : "") + difference.toFixed(digits) + " " + unit + " vs previous rep" : "";
       return '<article class="metric"><h3>' + title + '</h3><div class="measure"><b>' +
-        (Number.isFinite(value) ? value.toFixed(digits) : "—") + '</b><span>' + unit +
+        (Number.isFinite(value) ? value.toFixed(digits) : "—") + '</b>' + trend + '<span>' + unit +
         '</span></div><p class="delta">' + delta + '</p></article>';
     }).join("");
     if (key === "fwdhop") renderHopFeedback(result);
-    const isCOD = key === "anticipatedCODR" || key === "unanticipatedCODR";
-    $("feedback-note").textContent = result?.warning || (isCOD
-      ? "Signed impulse along " + config.codHeading + "° from global +X, from FP3 contact to toe-off."
+    const feedbackNote = result?.warning || (isCOD
+      ? "Magnitude of net FP3 horizontal impulse along " + config.codHeading + "° from global +X, from contact to toe-off."
       : task.note);
+    $("feedback-note").textContent = feedbackNote + (hasPrevious
+      ? " Arrows compare with the previous valid rep; green indicates improvement. Lower GCT is better."
+      : "");
   }
   function record(result, advance = true) {
-    if (!result || result.trial === staticTrial || result.id === state.ignored || state.results[result.trial]?.id === result.id) return;
-    const [task, rep] = result.trial.split("_");
+    const repTrial = result?.repTrial || result?.trial;
+    if (!result || repTrial === staticTrial || result.id === state.ignored || state.results[repTrial]?.id === result.id) return;
+    const [task, rep] = repTrial.split("_");
     const last = state.last[task];
-    const previous = last === result.trial ? state.results[last]?.previous : last;
-    const entry = {...result, previous};
+    let previous = last === repTrial ? state.results[last]?.previous : last;
+    while (previous && !usableResult(task, state.results[previous])) {
+      previous = state.results[previous]?.previous;
+    }
+    const entry = {...result, trial: repTrial,
+      captureTrial: result.trial === repTrial ? null : result.trial, previous};
+    if ((task === "anticipatedCODR" || task === "unanticipatedCODR")
+        && Number.isFinite(result.values?.impulse)) {
+      entry.values = {...result.values, impulse: Math.abs(result.values.impulse)};
+    }
     if (task === "fwdhop" && result.saved && Number.isFinite(result.values?.distance)) {
       const previousHop = Object.values(state.results)
-        .filter(item => item.trial !== result.trial && item.saved && item.trial.startsWith("fwdhop_")
+        .filter(item => item.trial !== repTrial && usableResult("fwdhop", item) && item.trial.startsWith("fwdhop_")
           && Number.isFinite(item.values?.distance))
         .reverse()
         .sort((a, b) => (b.recordedAt || 0) - (a.recordedAt || 0))[0];
       entry.previousHop = previousHop?.values;
       entry.recordedAt = Date.now();
     }
-    state.results[result.trial] = entry;
-    state.last[task] = result.trial;
+    state.results[repTrial] = entry;
+    state.last[task] = repTrial;
     state.lastId = result.id;
     if (advance) {
       state.task = task;
-      state.rep = result.saved ? firstOpen(task) : Number(rep);
+      state.rep = usableResult(task, entry) ? firstOpen(task) : Number(rep);
     }
     persist();
   }
   function rememberStatic(result) {
-    if (!staticId || !result?.saved || result.trial !== staticTrial || result.staticId !== staticId) return;
+    if (!staticId || !result?.saved || (result.repTrial || result.trial) !== staticTrial || result.staticId !== staticId) return;
     const folder = live ? config.folder : "";
-    if (state.staticMeasurement?.fileId === staticId && state.staticMeasurement.folder === folder) return;
-    state.staticMeasurement = {plates: 34, fileId: staticId, folder, mass: result.values?.mass, warning: result.warning};
+    const sameFile = state.staticMeasurement?.fileId === staticId && state.staticMeasurement.folder === folder;
+    const massWindowSeconds = result.values?.massWindowSeconds;
+    const mass = Number.isFinite(result.values?.mass) && massWindowSeconds >= 1 ? result.values.mass : null;
+    if (!sameFile || mass !== null) {
+      state.staticMeasurement = {
+        plates: 34, fileId: staticId, folder,
+        mass: mass !== null ? mass : sameFile ? state.staticMeasurement.mass : null,
+        quietSeconds: mass !== null ? massWindowSeconds : sameFile ? state.staticMeasurement.quietSeconds : null,
+        warning: result.warning
+      };
+      if (state.staticMeasurement.quietSeconds >= 1 && Number.isFinite(state.staticMeasurement.mass)) {
+        applyStaticMass(state.staticMeasurement.mass);
+      }
+      else if (!sameFile) applyStaticMass(null);
+    }
     persist();
   }
   async function sync(configure = false) {
@@ -515,13 +597,14 @@
       staticId = status.staticId || null;
       staticOptical = status.staticOptical;
       rememberStatic(status.last);
+      fillStaticMass();
       record(status.last, false);
       const previousActive = active;
       active = status.active;
       if (active && active !== previousActive) {
-        if (active === staticTrial) showingStatic = true;
+        if (status.activeRepTrial === staticTrial || isStaticTrialName(active)) showingStatic = true;
         else {
-          const [task, rep] = active.split("_");
+          const [task, rep] = (status.activeRepTrial || active).split("_");
           state.task = task;
           state.rep = Number(rep);
           showingStatic = false;
@@ -538,7 +621,7 @@
       render();
     }
   }
-  async function start(isStatic = false) {
+  async function start(isStatic = false, retry = false) {
     if (busy || active) return;
     if (!isStatic && !staticId) return;
     if (live && !config.folder) {
@@ -552,16 +635,20 @@
     render();
     try {
       if (live) {
-        const result = await api("start", {task, rep, config});
+        const result = await api("start", {task, rep, retry, config});
         if (isStatic && result.saved) {
           staticId = result.staticId;
           staticOptical = result.staticOptical;
+          fillStaticMass();
           message("static01 is already saved in this session.");
           return;
         }
         active = result.trial;
         const sent = result.routeNote || ("Start sent to Nexus at " + (result.triggerAddress || config.address) + ".");
-        message(sent + " Confirm Nexus is recording " + active + ".");
+        const retryNote = result.retryAttempt
+          ? " This retry is named " + active + "; the previous Nexus capture is kept."
+          : "";
+        message(sent + " Confirm Nexus is recording " + active + "." + retryNote);
       } else {
         active = isStatic ? staticTrial : trialId(task, rep);
         message("Simulated trial running. Stop to see the rep result.");
@@ -576,7 +663,7 @@
   }
   async function stop() {
     if (busy || !active) return;
-    const isStatic = active === staticTrial;
+    const isStatic = isStaticTrialName(active);
     actionVersion++;
     busy = true;
     render();
@@ -586,7 +673,7 @@
       const result = live ? await api("stop", {}) : {
         trial: active, id: String(Date.now()), saved: true, warning: "",
         staticId: isStatic ? "simulation" : null,
-        values: isStatic ? {mass: 70.4} : demoSamples[task]?.[rep - 1] || {}
+        values: isStatic ? {mass: 70.4, massWindowSeconds: 1.0} : demoSamples[task]?.[rep - 1] || {}
       };
       active = null;
       if (isStatic) {
@@ -594,8 +681,14 @@
         staticOptical = result?.staticOptical;
         if (!live) state.staticSaved = Boolean(staticId);
         rememberStatic(result);
-        message(staticId ? "static01 saved. Randomised tasks are ready."
-          : result?.warning || "Nexus has not saved static01 in the selected session folder.", !staticId);
+        if (staticId && Number.isFinite(result?.values?.mass) && result.values.massWindowSeconds >= 1) {
+          message("static01 saved. " + Number(result.values.mass).toFixed(1) +
+            " kg filled into Nexus setup. Randomised tasks are ready.");
+        } else if (staticId) {
+          message(result?.warning || "static01 saved, but body mass needs at least 1 second of quiet standing on FP3 and FP4.", true);
+        } else {
+          message(result?.warning || "Nexus has not saved static01 in the selected session folder.", true);
+        }
         return;
       }
       record(result);
@@ -697,9 +790,10 @@
     selectTask(state.order[index]);
   });
   $("start").addEventListener("click", () => start());
+  $("retry").addEventListener("click", () => start(showingStatic, true));
   $("stop").addEventListener("click", stop);
   $("static-trial").addEventListener("click", () => {
-    if (active === staticTrial) return stop();
+    if (isStaticTrialName(active)) return stop();
     if (!staticId) return start(true);
     showingStatic = true;
     message("");

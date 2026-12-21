@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
-from metrics import COD_TASKS, CUT_TASKS, FeedbackError, feedback, static_body_mass
+from metrics import COD_TASKS, CUT_TASKS, STATIC_MASS_WINDOW, FeedbackError, feedback, static_body_mass
 
 ROOT = Path(__file__).resolve().parent
 TASKS = {"sldj", "fwdhop"} | CUT_TASKS
@@ -772,7 +772,9 @@ class NexusSession:
                     static = static_file_status(nexus_session_folder(session_path))
                 except (ValueError, OSError):
                     pass
-            return {"active": active["trial"] if active else None, "last": self.last_result,
+            return {"active": active["trial"] if active else None,
+                    "activeRepTrial": active["repTrial"] if active else None,
+                    "last": self.last_result,
                     "stream": self.force_stream.status(), **static}
 
     def configure(self, data):
@@ -790,17 +792,28 @@ class NexusSession:
             is_static = task == STATIC_TRIAL
             if not is_static and (task not in TASKS or type(rep) is not int or rep not in range(1, 5)):
                 raise ValueError("Choose one of the five tasks and rep 01–04.")
-            trial = STATIC_TRIAL if is_static else f"{task}_{rep:02d}"
+            rep_trial = STATIC_TRIAL if is_static else f"{task}_{rep:02d}"
+            retry = data.get("retry") is True
+            trial = rep_trial
+            retry_attempt = None
             if is_static:
                 rep = None
             config = data["config"]
             folder = nexus_session_folder(config["folder"])
             static = static_file_status(folder)
-            if is_static and static["staticId"]:
+            if is_static and static["staticId"] and not retry:
                 return {"trial": STATIC_TRIAL, "saved": True, **static}
             if not is_static and not static["staticId"]:
                 raise ValueError("Record and save static01 in this Nexus session before starting a task.")
-            if trial_files(folder, trial):
+            if retry:
+                if is_static and not static["staticId"]:
+                    raise ValueError("Save static01 in Nexus before repeating its body-mass measurement.")
+                retry_attempt = 1
+                trial = f"{rep_trial}_retry{retry_attempt:02d}"
+                while trial_files(folder, trial):
+                    retry_attempt += 1
+                    trial = f"{rep_trial}_retry{retry_attempt:02d}"
+            elif trial_files(folder, trial):
                 if is_static:
                     raise ValueError("Incomplete static01 files already exist. Check that the trial has finished saving in Nexus. "
                                      "If the capture is incomplete, rename it in Nexus before retrying.")
@@ -832,10 +845,12 @@ class NexusSession:
                 if hz is not None:
                     self.force_stream.end_capture()
                 raise
-            self.active = dict(trial=trial, task=task, rep=rep, folder=folder,
+            self.active = dict(trial=trial, repTrial=rep_trial, retryAttempt=retry_attempt,
+                               task=task, rep=rep, folder=folder,
                                options=options, force_capture=hz is not None, force_warning=force_warning,
                                address=addresses, port=port, id=uuid4().hex)
-            return {"trial": trial, "hz": hz, "triggerAddress": ", ".join(addresses), "routeNote": route_note}
+            return {"trial": trial, "repTrial": rep_trial, "retryAttempt": retry_attempt,
+                    "hz": hz, "triggerAddress": ", ".join(addresses), "routeNote": route_note}
 
     def stop(self):
         with self.lock:
@@ -844,7 +859,7 @@ class NexusSession:
                 return self.last_result
             trial, task = active["trial"], active["task"]
             send_trigger("Stop", trial, active["address"], active["port"], active["rep"])
-            is_static = trial == STATIC_TRIAL
+            is_static = active["repTrial"] == STATIC_TRIAL
             values, warning = {}, active["force_warning"]
             hz = None
             if active["force_capture"]:
@@ -854,6 +869,7 @@ class NexusSession:
                         raise FeedbackError(capture_error)
                     if is_static:
                         values["mass"] = static_body_mass(samples[3], samples[4], hz)
+                        values["massWindowSeconds"] = STATIC_MASS_WINDOW
                     else:
                         values = feedback(task, samples, hz, active["options"])
                 except FeedbackError as exc:
@@ -878,7 +894,9 @@ class NexusSession:
                     f"No matching .x2d capture was found in {active['folder']}. Confirm this is the exact "
                     "participant or pilot session folder open in Nexus, and that Optical Camera Data is selected."
                 )
-            self.last_result = dict(trial=trial, values=values, warning=warning, saved=saved,
+            self.last_result = dict(trial=trial, repTrial=active["repTrial"],
+                                    retryAttempt=active["retryAttempt"],
+                                    values=values, warning=warning, saved=saved,
                                     hz=hz, id=active["id"], triggerAddress=", ".join(active["address"]), **static)
             self.active = None
             return self.last_result
@@ -972,7 +990,7 @@ def main():
             if edge is None:
                 print("Microsoft Edge was not found. Open this address manually: " + url, flush=True)
             else:
-                subprocess.Popen([edge, url], close_fds=True)
+                subprocess.Popen([edge, "--new-window", "--start-fullscreen", url], close_fds=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

@@ -40,23 +40,30 @@ class MetricsTests(unittest.TestCase):
 
     def test_both_cod_tasks_use_physical_fp3_and_the_45_degree_heading(self):
         off = (0.25, (0, 0, 0))
-        vectors = self.trace(off, (0.2, (100, 100, 900)), off)
         for task in COD_TASKS:
             with self.subTest(task=task):
                 settings = force_options(task, {"cutHeading": 90, "cutPlate": 2})
                 self.assertEqual((settings["plate"], settings["heading"]), (3, 45))
-                values = feedback(task, {1: [(0, 0, 0)], 3: vectors}, self.hz, settings)
-                self.assertAlmostEqual(values["impulse"], 20 * 2 ** 0.5, delta=0.1)
+                for sign in (-1, 1):
+                    with self.subTest(force_sign=sign):
+                        vectors = self.trace(off, (0.2, (sign * 100, sign * 100, 900)), off)
+                        values = feedback(task, {1: [(0, 0, 0)], 3: vectors}, self.hz, settings)
+                        self.assertAlmostEqual(values["impulse"], 20 * 2 ** 0.5, delta=0.1)
+                        self.assertAlmostEqual(values["gct"], 200, delta=0.5)
         jump_cut = force_options("jumpcut90", {"codHeading": 45})
         self.assertEqual(jump_cut["heading"], 90)
         self.assertAlmostEqual(feedback("jumpcut90", {3: vectors}, self.hz, jump_cut)["impulse"], 20, delta=0.1)
 
     def test_mass_sums_quiet_weight_on_fp3_and_fp4(self):
-        self.assertAlmostEqual(static_body_mass(self.trace((0.5, (0, 0, 30 * G))), self.trace((0.5, (0, 0, 43 * G))), self.hz), 73)
+        one_second = self.trace((1.0, (0, 0, 30 * G)))
+        one_second_other = self.trace((1.0, (0, 0, 43 * G)))
+        self.assertAlmostEqual(static_body_mass(one_second, one_second_other, self.hz), 73)
+        with self.assertRaisesRegex(FeedbackError, "at least 1.0 s"):
+            static_body_mass(self.trace((0.5, (0, 0, 30 * G))), self.trace((0.5, (0, 0, 43 * G))), self.hz)
         with self.assertRaises(FeedbackError):
-            static_body_mass(self.trace((0.5, (0, 0, 0))), self.trace((0.5, (0, 0, 0))), self.hz)
+            static_body_mass(self.trace((1.0, (0, 0, 0))), self.trace((1.0, (0, 0, 0))), self.hz)
         with self.assertRaises(FeedbackError):
-            static_body_mass(self.trace((0.25, (0, 0, 73 * G)), (0.25, (0, 0, 40 * G))), self.trace((0.5, (0, 0, 0))), self.hz)
+            static_body_mass(self.trace((0.5, (0, 0, 73 * G)), (0.5, (0, 0, 40 * G))), self.trace((1.0, (0, 0, 0))), self.hz)
 
     def test_hop_uses_quiet_start_and_requires_landing(self):
         quiet = (0.5, (4, 0, G * 70))
@@ -158,9 +165,18 @@ class CaptureTests(unittest.TestCase):
             static_result = session.stop()
             self.assertTrue(static_result["saved"])
             self.assertAlmostEqual(static_result["values"]["mass"], 70)
+            self.assertEqual(static_result["values"]["massWindowSeconds"], 1.0)
             self.assertFalse(static_result["staticOptical"])
             self.assertEqual(NexusSession().status(folder)["staticId"], static_result["staticId"])
             self.assertEqual(session.start(static)["staticId"], static_result["staticId"])
+            static_retry = session.start({**static, "retry": True})
+            self.assertEqual(static_retry["trial"], "static01_retry01")
+            self.assertEqual(session.status(folder)["activeRepTrial"], "static01")
+            Path(folder, "static01_retry01.x1d").write_bytes(b"Fresh quiet-standing device data")
+            static_retry_result = session.stop()
+            self.assertTrue(static_retry_result["saved"])
+            self.assertEqual(static_retry_result["repTrial"], "static01")
+            self.assertEqual(static_retry_result["values"]["massWindowSeconds"], 1.0)
             self.assertIsNone(session.status(other)["staticId"])
             with self.assertRaisesRegex(ValueError, "Record and save static01"):
                 session.start({**cut, "config": {"folder": other}})
@@ -177,9 +193,22 @@ class CaptureTests(unittest.TestCase):
             self.assertAlmostEqual(cut_result["values"]["impulse"], 20 * 2 ** 0.5, delta=0.1)
             with self.assertRaisesRegex(ValueError, "already exists"):
                 session.start(cut)
+            Path(folder, "anticipatedCODR_01_retry01.x2d").write_bytes(b"Previous retry capture")
+            retry = session.start({**cut, "retry": True})
+            self.assertEqual(retry["trial"], "anticipatedCODR_01_retry02")
+            self.assertEqual(retry["repTrial"], "anticipatedCODR_01")
+            self.assertEqual(retry["retryAttempt"], 2)
+            self.assertEqual(trigger.call_args_list[-1].args[:2], ("Start", "anticipatedCODR_01_retry02"))
+            Path(folder, "anticipatedCODR_01_retry02.x2d").write_bytes(b"Saved retry capture")
+            retry_result = session.stop()
+            self.assertTrue(retry_result["saved"])
+            self.assertEqual(retry_result["trial"], "anticipatedCODR_01_retry02")
+            self.assertEqual(retry_result["repTrial"], "anticipatedCODR_01")
         self.assertEqual([call.args[:2] for call in trigger.call_args_list], [
             ("Start", "static01"), ("Stop", "static01"),
+            ("Start", "static01_retry01"), ("Stop", "static01_retry01"),
             ("Start", "anticipatedCODR_01"), ("Stop", "anticipatedCODR_01"),
+            ("Start", "anticipatedCODR_01_retry02"), ("Stop", "anticipatedCODR_01_retry02"),
         ])
         self.assertIsNone(trigger.call_args_list[0].args[-1])
 

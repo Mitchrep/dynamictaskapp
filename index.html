@@ -178,7 +178,7 @@
       <h2>Nexus setup</h2>
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
-      <p class="muted"><strong>Force plate:</strong> All task feedback uses physical Nexus FP3.</p>
+      <p class="muted"><strong>Force plates:</strong> Forward-hop takeoff uses physical Nexus FP1 and landing uses FP3. Other task feedback uses FP3.</p>
       <p class="muted"><strong>Nexus plate mapping:</strong> DataStream plate order 1, 2, 3, 4 maps to Nexus FP4, FP3, FP1, FP2. The app displays and analyzes the Nexus plate labels. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
         <div class="full folder-setting">
@@ -295,9 +295,9 @@
   }
   let state = read(mode, null) || newSession();
   let config = {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
-    dropPlate: 3, hopPlate: 3, hopLanding: 3, cutPlate: 3, hopHeading: 0, cutHeading: 90, codHeading: 45, threshold: 20, mass: "",
+    dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3, hopHeading: 0, cutHeading: 90, codHeading: 45, threshold: 20, mass: "",
     hopForceProfile: "unknown", hopSource: "unknown", hopNativeHz: "", ...read("config", {})};
-  Object.assign(config, {dropPlate: 3, hopPlate: 3, hopLanding: 3, cutPlate: 3});
+  Object.assign(config, {dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3});
   write("config", config);
   let active = null;
   let busy = live;

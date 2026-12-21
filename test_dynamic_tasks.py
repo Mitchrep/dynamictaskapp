@@ -79,6 +79,17 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaisesRegex(FeedbackError, "lands"):
             feedback("fwdhop", {1: launch}, self.hz, self.settings())
 
+    def test_forward_hop_uses_fp1_takeoff_and_fp3_landing(self):
+        quiet = (0.5, (4, 0, G * 70))
+        push = (0.2, (704, 0, 950))
+        air = (0.4, (0, 0, 0))
+        landing = self.trace((1.1, (0, 0, 0)), (0.2, (0, 0, 900)))
+        settings = force_options("fwdhop", {})
+        self.assertEqual((settings["plate"], settings["landing"]), (1, 3))
+        values = feedback("fwdhop", {1: self.trace(quiet, push, air, (0.2, (0, 0, 0))), 3: landing},
+                          self.hz, settings)
+        self.assertAlmostEqual(values["distance"], 80, delta=0.2)
+
     def test_hop_hardware_settings_widen_range_without_moving_estimate(self):
         vectors = self.trace((0.5, (0, 0, G * 70)), (0.2, (700, 0, 950)),
                              (0.4, (0, 0, 0)), (0.2, (0, 0, 900)))

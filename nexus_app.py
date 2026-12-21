@@ -752,6 +752,7 @@ def force_options(task, config):
         raise ValueError("Enter a body mass between 15 and 300 kg, or leave it blank.")
     options = dict(plate=TASK_PLATE, landing=TASK_PLATE, threshold=threshold, heading=heading, mass=mass)
     if task == "fwdhop":
+        options["plate"] = 1
         options["uncertainty"] = hop_uncertainty_options(config)
     return options
 

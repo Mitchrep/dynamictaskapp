@@ -150,6 +150,8 @@
         <button class="control primary" id="start" aria-describedby="static-requirement" disabled>Start trial</button>
         <button class="control" id="retry" hidden disabled>Retry this rep</button>
         <button class="control" id="stop" disabled>Stop trial</button>
+        <button class="control" id="finish-unanticipated" hidden>Finish unanticipated task</button>
+        <button class="control" id="continue-unanticipated" hidden>Continue attempts</button>
         <button class="control next" id="next">Next condition →</button>
       </div>
       <p class="message muted" id="static-requirement">Record and save static01 before starting the tasks.</p>
@@ -161,6 +163,13 @@
       <h2>Start a new session?</h2>
       <p class="muted">This clears this screen’s rep results and randomises the task order. Nexus files stay in their session folder.</p>
       <div class="controls"><button class="control" value="cancel" autofocus>Cancel</button><button class="control primary" value="new">New session</button></div>
+    </form>
+  </dialog>
+  <dialog id="finish-unanticipated-confirm">
+    <form method="dialog">
+      <h2>Finish unanticipated cuts?</h2>
+      <p class="muted">Confirm that you have recorded four correct right cuts. The app will stop adding attempts to this task.</p>
+      <div class="controls"><button class="control" value="cancel" autofocus>Keep recording</button><button class="control primary" value="finish">Finish task</button></div>
     </form>
   </dialog>
   <!-- LIVE SETUP START -->
@@ -281,7 +290,8 @@
       const j = Math.floor(Math.random() * (i + 1));
       [order[i], order[j]] = [order[j], order[i]];
     }
-    return {order, task: order[0], rep: 1, results: {}, last: {}, lastId: null, ignored: null};
+    return {order, task: order[0], rep: 1, results: {}, last: {}, lastId: null,
+      ignored: null, unanticipatedFinished: false};
   }
   let state = read(mode, null) || newSession();
   let config = {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
@@ -307,7 +317,33 @@
     const required = tasks[task]?.metrics;
     return Boolean(result?.saved && required && required.every(([metric]) => Number.isFinite(result.values?.[metric])));
   }
+  function highestUnanticipatedAttempt() {
+    return Object.keys(state.results).reduce((max, id) => {
+      const match = id.match(/^unanticipatedCODR_(\d+)$/);
+      return match ? Math.max(max, Number(match[1])) : max;
+    }, 0);
+  }
+  function attemptNumbers(task) {
+    if (task !== "unanticipatedCODR") return reps;
+    const highest = highestUnanticipatedAttempt();
+    const last = state.unanticipatedFinished ? highest : Math.max(highest, state.rep || 1);
+    return Array.from({length: Math.max(4, last)}, (_, index) => index + 1);
+  }
+  function unanticipatedAttemptCount() {
+    return Object.keys(state.results).filter(id => /^unanticipatedCODR_\d+$/.test(id)).length;
+  }
+  function unanticipatedCapturedCount() {
+    return Object.keys(state.results).filter(id => /^unanticipatedCODR_\d+$/.test(id)
+      && usableResult("unanticipatedCODR", state.results[id])).length;
+  }
   function firstOpen(task) {
+    if (task === "unanticipatedCODR") {
+      const numbers = attemptNumbers(task);
+      const incomplete = numbers.find(number => state.results[trialId(task, number)]
+        && !usableResult(task, state.results[trialId(task, number)]));
+      if (incomplete) return incomplete;
+      return Math.max(0, ...numbers) + 1;
+    }
     return reps.find(rep => !usableResult(task, state.results[trialId(task, rep)])) || 4;
   }
   function applyStaticMass(mass) {
@@ -384,7 +420,8 @@
     const staticView = showingStatic || staticActive;
     const locked = busy || Boolean(active);
     const done = Object.entries(state.results).filter(([id, result]) =>
-      usableResult(id.split("_")[0], result)).length;
+      id.split("_")[0] !== "unanticipatedCODR" && usableResult(id.split("_")[0], result)).length +
+      (state.unanticipatedFinished ? 4 : 0);
     $("capture-status").textContent = live
       ? (active ? "Start sent to Nexus" : connected ? "Live · " + forceStream.plates.length + " plates" :
         forceStream.state === "no-force-data" ? "Nexus live · no force samples" : "Waiting for Nexus force data")
@@ -442,30 +479,41 @@
     $("trial-id").textContent = staticView ? staticTrial : trial;
     $("tasks").innerHTML = state.order.map((id, index) => {
       const count = reps.filter(n => usableResult(id, state.results[trialId(id, n)])).length;
+      const detail = id === "unanticipatedCODR"
+        ? state.unanticipatedFinished ? "4 / 4 right cuts · finished" : unanticipatedAttemptCount() + " attempts · finish after 4 right cuts"
+        : count + " / 4 recorded";
       return '<li><button class="task" data-task="' + id + '" aria-current="' + (!staticView && id === key) + '"' +
         (locked ? ' disabled' : '') + '><span class="order">' + pad(index + 1) +
-        '</span><span><strong>' + tasks[id].title + '</strong><small>' + count +
-        ' / 4 recorded</small></span></button></li>';
+        '</span><span><strong>' + tasks[id].title + '</strong><small>' + detail +
+        '</small></span></button></li>';
     }).join("");
     $("reps").hidden = staticView;
-    $("reps").innerHTML = reps.map(n => {
+    $("reps").innerHTML = attemptNumbers(key).map(n => {
       const result = state.results[trialId(key, n)];
       const label = usableResult(key, result) ? "Recorded" : result ? "Retry available" : "";
       const status = [n === 1 ? "Calibration" : "", label].filter(Boolean).join(" · ");
       return '<button class="rep" data-rep="' + n + '" aria-pressed="' + (n === rep) + '"' +
         (locked ? ' disabled' : '') + '><strong>' + pad(n) + '</strong><small>' + status + '</small></button>';
     }).join("");
-    $("progress-text").textContent = done + " of 20 reps recorded";
+    $("progress-text").textContent = key === "unanticipatedCODR" && !state.unanticipatedFinished
+      ? unanticipatedAttemptCount() + " attempts · continue until four right cuts, then finish"
+      : done + " of 20 reps recorded";
     $("progress-bar").value = done;
     $("static-requirement").hidden = staticView || Boolean(staticId);
     $("start").hidden = staticView;
     const repResult = state.results[trial];
-    $("start").disabled = locked || !staticId || (live && !connected) || Boolean(repResult);
+    $("start").disabled = locked || !staticId || (live && !connected) || Boolean(repResult) ||
+      (key === "unanticipatedCODR" && state.unanticipatedFinished);
     const retryStaticAvailable = staticView && !staticActive && Boolean(staticId) && !hasVerifiedStaticMass();
     const retryRepAvailable = !staticView && Boolean(repResult) && !usableResult(key, repResult);
     $("retry").hidden = !retryStaticAvailable && !retryRepAvailable;
     $("retry").textContent = staticView ? "Repeat static trial" : "Retry this rep";
     $("retry").disabled = locked || !staticId || (live && !connected);
+    const unanticipatedView = !staticView && key === "unanticipatedCODR";
+    $("finish-unanticipated").hidden = !unanticipatedView || state.unanticipatedFinished;
+    $("finish-unanticipated").disabled = locked || unanticipatedCapturedCount() < 4;
+    $("continue-unanticipated").hidden = !unanticipatedView || !state.unanticipatedFinished;
+    $("continue-unanticipated").disabled = locked;
     $("stop").disabled = busy || !active;
     $("stop").classList.toggle("stop", Boolean(active));
     $("stop").textContent = staticView ? "Stop static trial" : "Stop trial";
@@ -527,7 +575,10 @@
     const feedbackNote = result?.warning || (isCOD
       ? "Magnitude of net FP3 horizontal impulse along " + config.codHeading + "° from global +X, from contact to toe-off."
       : task.note);
-    $("feedback-note").textContent = feedbackNote + (hasPrevious
+    const unanticipatedNote = key === "unanticipatedCODR"
+      ? "Attempts continue as 01, 02, 03 … until you finish after four correct right cuts."
+      : "";
+    $("feedback-note").textContent = [feedbackNote, unanticipatedNote].filter(Boolean).join(" ") + (hasPrevious
       ? " Arrows compare with the previous valid rep; green indicates improvement. Lower GCT is better."
       : "");
   }
@@ -792,6 +843,28 @@
   $("start").addEventListener("click", () => start());
   $("retry").addEventListener("click", () => start(showingStatic, true));
   $("stop").addEventListener("click", stop);
+  $("finish-unanticipated").addEventListener("click", () => {
+    if (unanticipatedCapturedCount() < 4) {
+      message("Capture at least four unanticipated cut trials with complete feedback before finishing.", true);
+      return;
+    }
+    $("finish-unanticipated-confirm").showModal();
+  });
+  $("finish-unanticipated-confirm").addEventListener("close", () => {
+    if ($("finish-unanticipated-confirm").returnValue !== "finish") return;
+    state.unanticipatedFinished = true;
+    state.rep = Math.max(1, highestUnanticipatedAttempt());
+    persist();
+    render();
+    message("Unanticipated cut task finished. Four right cuts confirmed.");
+  });
+  $("continue-unanticipated").addEventListener("click", () => {
+    state.unanticipatedFinished = false;
+    state.rep = firstOpen("unanticipatedCODR");
+    persist();
+    render();
+    message("Unanticipated cut attempts resumed.");
+  });
   $("static-trial").addEventListener("click", () => {
     if (isStaticTrialName(active)) return stop();
     if (!staticId) return start(true);

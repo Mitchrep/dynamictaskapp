@@ -790,8 +790,9 @@ class NexusSession:
                 raise ValueError("Stop the current Nexus trial first.")
             task, rep = data["task"], data.get("rep")
             is_static = task == STATIC_TRIAL
-            if not is_static and (task not in TASKS or type(rep) is not int or rep not in range(1, 5)):
-                raise ValueError("Choose one of the five tasks and rep 01–04.")
+            valid_rep = type(rep) is int and 1 <= rep <= (9999 if task == "unanticipatedCODR" else 4)
+            if not is_static and (task not in TASKS or not valid_rep):
+                raise ValueError("Choose a rep 01–04, or an unanticipated cut attempt 01–9999.")
             rep_trial = STATIC_TRIAL if is_static else f"{task}_{rep:02d}"
             retry = data.get("retry") is True
             trial = rep_trial

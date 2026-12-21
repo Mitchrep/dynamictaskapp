@@ -204,11 +204,21 @@ class CaptureTests(unittest.TestCase):
             self.assertTrue(retry_result["saved"])
             self.assertEqual(retry_result["trial"], "anticipatedCODR_01_retry02")
             self.assertEqual(retry_result["repTrial"], "anticipatedCODR_01")
+            unanticipated = {"task": "unanticipatedCODR", "rep": 5, "config": config}
+            extra_attempt = session.start(unanticipated)
+            self.assertEqual(extra_attempt["trial"], "unanticipatedCODR_05")
+            Path(folder, "unanticipatedCODR_05.x2d").write_bytes(b"Saved fifth unanticipated attempt")
+            extra_result = session.stop()
+            self.assertTrue(extra_result["saved"])
+            self.assertEqual(extra_result["trial"], "unanticipatedCODR_05")
+            with self.assertRaisesRegex(ValueError, "attempt 01–9999"):
+                session.start({"task": "anticipatedCODR", "rep": 5, "config": config})
         self.assertEqual([call.args[:2] for call in trigger.call_args_list], [
             ("Start", "static01"), ("Stop", "static01"),
             ("Start", "static01_retry01"), ("Stop", "static01_retry01"),
             ("Start", "anticipatedCODR_01"), ("Stop", "anticipatedCODR_01"),
             ("Start", "anticipatedCODR_01_retry02"), ("Stop", "anticipatedCODR_01_retry02"),
+            ("Start", "unanticipatedCODR_05"), ("Stop", "unanticipatedCODR_05"),
         ])
         self.assertIsNone(trigger.call_args_list[0].args[-1])
 

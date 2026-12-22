@@ -2,10 +2,12 @@
 
 import argparse
 import ctypes
+import hashlib
 import ipaddress
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import struct
@@ -36,39 +38,79 @@ DATASTREAM_SUCCESS = 2
 DATASTREAM_NO_FRAME = 10
 DATASTREAM_CLIENT_PULL = 0
 DATASTREAM_FRAME_TIMEOUT = 2.0
+DATASTREAM_FORCE_PLATE_TYPE = 1
+PLATE_MAPPING_ALGORITHM = "nexus-device-id-v1"
 TRIGGER_BROADCAST_ADDRESS = "255.255.255.255"
 TRIGGER_SOURCE_PORT = 31
-# Nexus's Device tree order on this workstation differs from the DataStream SDK
-# order. These are the physical plate labels shown by Nexus for SDK indices 0–3.
-NEXUS_PLATE_BY_DATASTREAM_INDEX = {0: 4, 1: 3, 2: 1, 3: 2}
 
 
-def nexus_plate_id_for_datastream_index(index):
-    index = int(index)
-    return NEXUS_PLATE_BY_DATASTREAM_INDEX.get(index, index + 1)
+def nexus_force_plate_metadata(folder):
+    """Read current Nexus plate labels, DeviceIDs and global positions from saved system metadata."""
+    try:
+        files = sorted(Path(folder).glob("*.system"), key=lambda path: path.stat().st_mtime_ns,
+                       reverse=True)
+    except OSError:
+        return {}, {}
+    for system_file in files:
+        try:
+            root = ET.parse(system_file).getroot()
+        except (OSError, ET.ParseError):
+            continue
+        device_to_plate, positions = {}, {}
+        for item in root.iter("ParamList"):
+            params = {child.attrib.get("name"): child.attrib.get("value")
+                      for child in item if child.tag == "Param"}
+            if params.get("DeviceCategory") != "Force Plate":
+                continue
+            try:
+                plate = int(params["UserID"]) + 1
+                device_id = int(params["DeviceID"])
+                position = (float(params["StandardPosition_X"]),
+                            float(params["StandardPosition_Y"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            device_to_plate[device_id] = plate
+            positions[plate] = position
+        if set(positions) == {1, 2, 3, 4} and len(device_to_plate) == 4:
+            return device_to_plate, positions
+    return {}, {}
+
+
+def nexus_plate_mapping_version(device_to_plate):
+    if len(device_to_plate) != 4 or set(device_to_plate.values()) != {1, 2, 3, 4}:
+        return ""
+    encoded = json.dumps(sorted((int(device), int(plate)) for device, plate in device_to_plate.items()))
+    digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()[:16]
+    return f"{PLATE_MAPPING_ALGORITHM}:{digest}"
+
+
+def map_datastream_plate_names(device_names, device_to_plate):
+    """Match SDK force-plate enumeration to the Nexus plate numbers."""
+    plate_ids, used_device_ids, used_direct_labels = [], False, False
+    for name in device_names:
+        device = re.search(r"\bDevice\s+(\d+)\s*$", name, re.IGNORECASE)
+        if device:
+            plate_id = device_to_plate.get(int(device.group(1)))
+            used_device_ids = True
+        else:
+            direct = re.search(r"(?:#\s*|\bFP\s*#?\s*|\bForce\s*Plate\s*#?\s*)(\d+)\s*$",
+                               name, re.IGNORECASE)
+            plate_id = int(direct.group(1)) if direct else None
+            used_direct_labels = used_direct_labels or direct is not None
+        if plate_id not in {1, 2, 3, 4}:
+            return None, "", f"Nexus device '{name}' could not be matched to an FP label in the saved system metadata."
+        plate_ids.append(plate_id)
+    if len(plate_ids) != 4 or len(set(plate_ids)) != 4:
+        return None, "", "Nexus did not expose four unique force-plate labels to DataStream."
+    source = "Nexus DeviceID and UserID" if used_device_ids else "Nexus device names"
+    if used_direct_labels and used_device_ids:
+        source = "Nexus DeviceID, UserID and device names"
+    return tuple(plate_ids), source, ""
 
 
 def nexus_plate_heading(folder, start_plate, target_plate):
     """Find the global direction between Nexus FP labels in the saved system setup."""
-    system_file = Path(folder) / f"{STATIC_TRIAL}.system"
-    try:
-        root = ET.parse(system_file).getroot()
-    except (OSError, ET.ParseError):
-        return None
-
-    positions = {}
-    for item in root.iter("ParamList"):
-        params = {child.attrib.get("name"): child.attrib.get("value")
-                  for child in item if child.tag == "Param"}
-        if params.get("DeviceCategory") != "Force Plate":
-            continue
-        try:
-            # Nexus stores the four force plate UserIDs as zero-based labels.
-            plate = int(params["UserID"]) + 1
-            positions[plate] = (float(params["StandardPosition_X"]),
-                                float(params["StandardPosition_Y"]))
-        except (KeyError, TypeError, ValueError):
-            continue
+    _, positions = nexus_force_plate_metadata(folder)
     if start_plate not in positions or target_plate not in positions:
         return None
     dx = positions[target_plate][0] - positions[start_plate][0]
@@ -271,7 +313,13 @@ def _datastream_c_directory():
 class ViconNativeClient:
     """Small ctypes adapter for the installed Vicon DataStream C SDK."""
 
-    def __init__(self, host):
+    def __init__(self, host, device_to_plate=None):
+        self.device_to_plate = {int(device): int(plate)
+                                for device, plate in (device_to_plate or {}).items()}
+        self.force_plate_ids = None
+        self.mapping_ready = False
+        self.mapping_source = ""
+        self.mapping_error = "Waiting for Nexus force-plate device names."
         directory = _datastream_c_directory()
         if directory is None:
             raise FeedbackError(
@@ -318,6 +366,12 @@ class ViconNativeClient:
         lib.Client_GetFrameRate.restype = None
         lib.Client_GetForcePlateCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(_COutputCount)]
         lib.Client_GetForcePlateCount.restype = None
+        lib.Client_GetDeviceCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(_COutputCount)]
+        lib.Client_GetDeviceCount.restype = None
+        lib.Client_GetDeviceName.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)
+        ]
+        lib.Client_GetDeviceName.restype = ctypes.c_int
         lib.Client_GetForcePlateSubsamples.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(_COutputCount)]
         lib.Client_GetForcePlateSubsamples.restype = None
         lib.Client_GetGlobalForceVectorForSubsample.argtypes = [
@@ -329,6 +383,46 @@ class ViconNativeClient:
     def _check(result, action):
         if result != DATASTREAM_SUCCESS:
             raise FeedbackError(f"{action} failed (Vicon DataStream result {result}).")
+
+    def _discover_force_plate_ids(self, count):
+        devices = _COutputCount()
+        self.library.Client_GetDeviceCount(self.client, ctypes.byref(devices))
+        if devices.result != DATASTREAM_SUCCESS:
+            self.mapping_error = "Nexus DataStream did not provide its device list."
+            self.force_plate_ids = tuple(None for _ in range(count))
+            return
+        names = []
+        for index in range(devices.count):
+            name = ctypes.create_string_buffer(128)
+            device_type = ctypes.c_int()
+            result = self.library.Client_GetDeviceName(
+                self.client, index, len(name), name, ctypes.byref(device_type)
+            )
+            if result == DATASTREAM_SUCCESS and device_type.value == DATASTREAM_FORCE_PLATE_TYPE:
+                names.append(name.value.decode("utf-8", "replace"))
+        if len(names) != count:
+            self.mapping_error = (
+                f"Nexus reports {count} force plates but listed {len(names)} force-plate devices."
+            )
+            self.force_plate_ids = tuple(None for _ in range(count))
+            return
+        plate_ids, source, error = map_datastream_plate_names(names, self.device_to_plate)
+        if plate_ids is None:
+            self.mapping_error = error
+            self.force_plate_ids = tuple(None for _ in range(count))
+            return
+        self.force_plate_ids = plate_ids
+        self.mapping_ready = True
+        self.mapping_source = source
+        self.mapping_error = ""
+
+    def mapping_status(self):
+        return {
+            "mappingReady": self.mapping_ready,
+            "mappingSource": self.mapping_source,
+            "mappingError": self.mapping_error,
+            "plateMapping": {str(index + 1): plate for index, plate in enumerate(self.force_plate_ids or ())},
+        }
 
     def next_frame(self):
         no_frame_since = None
@@ -359,6 +453,9 @@ class ViconNativeClient:
         self._check(plate_count.result, "Discover Nexus force plates")
         if not math.isfinite(rate.rate) or rate.rate <= 0:
             raise FeedbackError("Nexus returned an invalid camera frame rate.")
+        if (self.force_plate_ids is None or len(self.force_plate_ids) != plate_count.count
+                or not self.mapping_ready):
+            self._discover_force_plate_ids(plate_count.count)
 
         vectors = {}
         for index in range(plate_count.count):
@@ -379,8 +476,9 @@ class ViconNativeClient:
                     values = []
                     break
                 values.append(list(force.vector))
-            # Translate SDK enumeration to the physical Nexus plate number.
-            vectors[str(nexus_plate_id_for_datastream_index(index))] = values
+            # Label each SDK stream from Nexus's current device names and system metadata.
+            plate_id = self.force_plate_ids[index] if self.mapping_ready else index + 1
+            vectors[str(plate_id)] = values
         return frame.frame, rate.rate, vectors
 
     def close(self):
@@ -396,16 +494,18 @@ class ViconNativeClient:
             self.dll_directory = None
 
 
-def stream_forces(host):
+def stream_forces(host, device_to_plate=None):
     """Keep the native DataStream client alive and emit every available plate."""
     while True:
         client = None
         try:
-            client = ViconNativeClient(host)
-            print(json.dumps({"kind": "status", "connected": True, "host": host}), flush=True)
+            client = ViconNativeClient(host, device_to_plate)
+            print(json.dumps({"kind": "status", "connected": True, "host": host,
+                              **client.mapping_status()}), flush=True)
             while True:
                 frame, rate, vectors = client.next_frame()
-                print(json.dumps({"kind": "frame", "frame": frame, "rate": rate, "vectors": vectors}), flush=True)
+                print(json.dumps({"kind": "frame", "frame": frame, "rate": rate, "vectors": vectors,
+                                  **client.mapping_status()}), flush=True)
         except Exception as exc:
             print(json.dumps({
                 "kind": "status", "connected": False, "host": host,
@@ -436,17 +536,26 @@ class ForceStream:
         self.vectors = {}
         self.plates = []
         self.plate_count = 0
+        self.device_to_plate = {}
+        self.mapping_version = ""
+        self.mapping_ready = False
+        self.mapping_source = ""
+        self.mapping_error = "Waiting for Nexus force-plate mapping."
+        self.plate_mapping = {}
         self.capture = None
         self.configure(host)
 
-    def configure(self, host):
+    def configure(self, host, folder=None):
         host = str(host or DEFAULT_DATASTREAM_HOST).strip()
         if not host or len(host) > 255 or any(char in host for char in "\r\n\0"):
             raise ValueError("Enter the Nexus DataStream host and port, for example localhost:801.")
+        device_to_plate, _ = nexus_force_plate_metadata(folder) if folder else ({}, {})
+        mapping_version = nexus_plate_mapping_version(device_to_plate)
         with self.lock:
             if self.capture:
                 raise ValueError("Stop the current Nexus trial before changing the DataStream host.")
-            if self.host == host and self.process and self.process.poll() is None:
+            if (self.host == host and self.device_to_plate == device_to_plate
+                    and self.process and self.process.poll() is None):
                 return self._status_locked()
             previous_process, previous_thread = self.process, self.thread
             self.generation += 1
@@ -463,6 +572,12 @@ class ForceStream:
             self.vectors = {}
             self.plates = []
             self.plate_count = 0
+            self.device_to_plate = device_to_plate
+            self.mapping_version = mapping_version
+            self.mapping_ready = False
+            self.mapping_source = ""
+            self.mapping_error = "Waiting for Nexus force-plate device names."
+            self.plate_mapping = {}
             self.changed.notify_all()
         if previous_process and previous_process.poll() is None:
             previous_process.terminate()
@@ -474,7 +589,8 @@ class ForceStream:
             previous_thread.join(timeout=2)
         try:
             process = subprocess.Popen(
-                [sys.executable, "-B", str(Path(__file__).resolve()), "--force-stream", host],
+                [sys.executable, "-B", str(Path(__file__).resolve()), "--force-stream", host,
+                 json.dumps(device_to_plate)],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -500,6 +616,7 @@ class ForceStream:
                             return
                         self.connected = bool(payload.get("connected"))
                         self.error = payload.get("error", "")
+                        self._set_mapping_locked(payload)
                         self.changed.notify_all()
                     continue
                 if payload.get("kind") == "frame":
@@ -535,6 +652,7 @@ class ForceStream:
         with self.changed:
             if generation != self.generation:
                 return
+            self._set_mapping_locked(payload)
             if self.capture:
                 self._record_locked(frame, rate, vectors)
             self.connected = True
@@ -547,6 +665,12 @@ class ForceStream:
             self.plate_count = len(vectors)
             self.plates = sorted(summaries, key=lambda item: item["id"])
             self.changed.notify_all()
+
+    def _set_mapping_locked(self, payload):
+        self.mapping_ready = bool(payload.get("mappingReady", False))
+        self.mapping_source = str(payload.get("mappingSource") or "")
+        self.mapping_error = str(payload.get("mappingError") or "")
+        self.plate_mapping = payload.get("plateMapping") or {}
 
     def _record_locked(self, frame, rate, vectors):
         capture = self.capture
@@ -588,7 +712,8 @@ class ForceStream:
 
     def _status_locked(self):
         fresh = self.last_received is not None and time.monotonic() - self.last_received <= 2
-        state = "streaming" if self.connected and fresh and self.plates else (
+        state = "mapping-error" if self.connected and fresh and self.plate_count and not self.mapping_ready else (
+            "streaming" if self.connected and fresh and self.plates else
             "no-force-data" if self.connected and fresh and self.plate_count else
             "waiting" if self.connected else "error" if self.error else "connecting"
         )
@@ -597,12 +722,12 @@ class ForceStream:
             "state": state, "connected": self.connected and fresh, "host": self.host,
             "error": self.error, "frame": self.last_frame, "frameRate": self.frame_rate,
             "forceRate": self.force_rate, "ageMs": age_ms,
+            "mappingReady": self.mapping_ready, "mappingSource": self.mapping_source,
+            "mappingError": self.mapping_error, "mappingVersion": self.mapping_version,
             "plateCount": self.plate_count if fresh else 0,
-            "plateIds": sorted(nexus_plate_id_for_datastream_index(index)
-                                for index in range(self.plate_count)) if fresh else [],
-            "plateMapping": {str(index + 1): nexus_plate_id_for_datastream_index(index)
-                             for index in range(self.plate_count)},
-            "plates": list(self.plates) if fresh else [],
+            "plateIds": sorted(item["id"] for item in self.plates) if fresh and self.mapping_ready else [],
+            "plateMapping": self.plate_mapping,
+            "plates": list(self.plates) if fresh and self.mapping_ready else [],
         }
 
     def status(self):
@@ -615,6 +740,9 @@ class ForceStream:
         with self.changed:
             while True:
                 status = self._status_locked()
+                if status["state"] == "mapping-error":
+                    raise FeedbackError(status["mappingError"] or
+                                        "Nexus force-plate labels could not be matched to the active System.")
                 available = {item["id"] for item in self.plates}
                 sample_counts = {len(self.vectors.get(str(plate), [])) for plate in required}
                 if status["state"] == "streaming" and required <= available and len(sample_counts) == 1 and 0 not in sample_counts:
@@ -637,6 +765,9 @@ class ForceStream:
     def begin_capture(self, plates):
         with self.changed:
             status = self._status_locked()
+            if not self.mapping_ready:
+                raise FeedbackError(self.mapping_error or
+                                    "Nexus force-plate labels could not be matched to the active System.")
             if status["state"] != "streaming":
                 if status["state"] == "no-force-data":
                     raise FeedbackError("Nexus is live but the force plate devices are not sending subsamples. Check their status in Nexus.")
@@ -714,13 +845,19 @@ def capture_signature(folder, name, extensions):
 
 
 def static_file_status(folder):
-    device_file = capture_signature(folder, STATIC_TRIAL, DEVICE_CAPTURE)
-    static_id = None
-    if device_file:
-        size, modified = device_file[0]
-        static_id = f"{size}:{modified}"
-    return {"staticId": static_id,
-            "staticOptical": bool(capture_signature(folder, STATIC_TRIAL, OPTICAL_CAPTURE))}
+    candidates = []
+    for path in folder.iterdir():
+        if (path.is_file() and path.suffix.lower() == ".x1d"
+                and re.fullmatch(r"static01(?:_retry\d+)?", path.stem, re.IGNORECASE)):
+            signature = capture_signature(folder, path.stem, DEVICE_CAPTURE)
+            if signature:
+                candidates.append((path.stat().st_mtime_ns, path.stem, signature))
+    if not candidates:
+        return {"staticId": None, "staticOptical": False}
+    _, trial_name, device_file = max(candidates)
+    size, modified = device_file[0]
+    return {"staticId": f"{size}:{modified}", "staticOptical": bool(
+        capture_signature(folder, trial_name, OPTICAL_CAPTURE)), "staticTrialName": trial_name}
 
 
 def find_capture(folder, name, timeout=20, *, extensions=OPTICAL_CAPTURE):
@@ -788,6 +925,8 @@ def force_options(task, config):
     if mass is not None and not 15 <= mass <= 300:
         raise ValueError("Enter a body mass between 15 and 300 kg, or leave it blank.")
     options = dict(plate=TASK_PLATE, landing=TASK_PLATE, threshold=threshold, heading=heading, mass=mass)
+    if task in COD_TASKS:
+        options["candidatePlates"] = [3, 4]
     if task == "fwdhop":
         options["plate"] = 1
         options["uncertainty"] = hop_uncertainty_options(config)
@@ -819,8 +958,9 @@ class NexusSession:
         with self.lock:
             if self.active:
                 raise ValueError("Stop the current Nexus trial before changing the DataStream host.")
-            static = static_file_status(nexus_session_folder(data["folder"])) if "folder" in data else {}
-            return {"stream": self.force_stream.configure(data.get("host")), **static}
+            folder = nexus_session_folder(data["folder"]) if data.get("folder") else None
+            static = static_file_status(folder) if folder else {}
+            return {"stream": self.force_stream.configure(data.get("host"), folder), **static}
 
     def start(self, data):
         with self.lock:
@@ -857,6 +997,27 @@ class NexusSession:
                     raise ValueError("Incomplete static01 files already exist. Check that the trial has finished saving in Nexus. "
                                      "If the capture is incomplete, rename it in Nexus before retrying.")
                 raise ValueError(f"{trial} already exists in the Nexus session folder. Select an unused rep.")
+            device_to_plate, _ = nexus_force_plate_metadata(folder)
+            mapping_version = nexus_plate_mapping_version(device_to_plate)
+            if not mapping_version:
+                raise FeedbackError(
+                    "Nexus force-plate mapping is missing from this session folder. Select the active participant session "
+                    "in Nexus setup and confirm its saved .system file lists FP1–FP4."
+                )
+            if not is_static:
+                if (config.get("massMappingVersion") != mapping_version
+                        or config.get("massStaticId") != static["staticId"]):
+                    raise ValueError(
+                        "The saved body mass does not match the current Nexus force-plate mapping and static file. "
+                        "Repeat static01 with one foot on FP3 and one on FP4, stand still for at least 1 second, "
+                        "then stop the static trial."
+                    )
+                try:
+                    mass = float(config.get("mass"))
+                except (TypeError, ValueError):
+                    mass = None
+                if mass is None or not 15 <= mass <= 300:
+                    raise ValueError("Repeat static01 to capture a valid combined FP3 + FP4 body mass before starting tasks.")
             address = str(ipaddress.IPv4Address(config.get("address") or "127.0.0.1"))
             port = int(config.get("port") or 30)
             if not 1 <= port <= 65535:
@@ -874,14 +1035,13 @@ class NexusSession:
                     options["heading"] = geometry_heading
             hz = None
             force_warning = ""
-            self.force_stream.configure(config.get("host") or DEFAULT_DATASTREAM_HOST)
+            self.force_stream.configure(config.get("host") or DEFAULT_DATASTREAM_HOST, folder)
             if is_static:
-                try:
-                    hz = self.force_stream.begin_capture({3, 4})
-                except FeedbackError:
-                    force_warning = "Synchronized FP3 and FP4 samples were unavailable to estimate body mass."
+                self.force_stream.wait_ready({3, 4})
+                hz = self.force_stream.begin_capture({3, 4})
             else:
-                plates = {options["plate"], options["landing"]}
+                plates = ({3, 4} if task in COD_TASKS
+                          else {options["plate"], options["landing"]})
                 self.force_stream.wait_ready(plates)
                 hz = self.force_stream.begin_capture(plates)
             try:
@@ -893,6 +1053,7 @@ class NexusSession:
             self.active = dict(trial=trial, repTrial=rep_trial, retryAttempt=retry_attempt,
                                task=task, rep=rep, folder=folder,
                                options=options, force_capture=hz is not None, force_warning=force_warning,
+                               mappingVersion=mapping_version,
                                address=addresses, port=port, id=uuid4().hex)
             return {"trial": trial, "repTrial": rep_trial, "retryAttempt": retry_attempt,
                     "hz": hz, "triggerAddress": ", ".join(addresses), "routeNote": route_note}
@@ -942,7 +1103,8 @@ class NexusSession:
             self.last_result = dict(trial=trial, repTrial=active["repTrial"],
                                     retryAttempt=active["retryAttempt"],
                                     values=values, warning=warning, saved=saved,
-                                    hz=hz, id=active["id"], triggerAddress=", ".join(active["address"]), **static)
+                                    hz=hz, id=active["id"], mappingVersion=active["mappingVersion"],
+                                    triggerAddress=", ".join(active["address"]), **static)
             self.active = None
             return self.last_result
 
@@ -1046,7 +1208,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--force-stream":
-        stream_forces(sys.argv[2])
+    if len(sys.argv) == 4 and sys.argv[1] == "--force-stream":
+        stream_forces(sys.argv[2], json.loads(sys.argv[3]))
     else:
         main()

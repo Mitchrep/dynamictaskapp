@@ -235,8 +235,8 @@
   const $ = id => root.querySelector("#" + id);
   const staticTrial = "static01";
   const isStaticTrialName = trial => trial === staticTrial || trial?.startsWith(staticTrial + "_retry");
-  const cutImpulse = ["impulse", "Cutting impulse magnitude · FP3", "N·s", 1];
-  const cutMetrics = [cutImpulse, ["gct", "Ground contact time · FP3", "ms", 0]];
+  const cutImpulse = ["impulse", "Cutting impulse magnitude", "N·s", 1];
+  const cutMetrics = [cutImpulse, ["gct", "Ground contact time", "ms", 0]];
   const tasks = {
     sldj: { title: "Single-leg drop vertical jump", note: "Rebound and land on the selected plate.",
       metrics: [["height", "Jump height", "cm", 1], ["flight", "Flight time", "ms", 0]] },
@@ -296,6 +296,7 @@
   let state = read(mode, null) || newSession();
   let config = {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
     dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3, hopHeading: -90, cutHeading: 90, codHeading: 45, threshold: 20, mass: "",
+    massMappingVersion: "", massStaticId: "",
     hopForceProfile: "unknown", hopSource: "unknown", hopNativeHz: "", ...read("config", {})};
   Object.assign(config, {dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3});
   if (Number(config.hopHeading) === 0) config.hopHeading = -90;
@@ -356,9 +357,11 @@
   }
   function fillStaticMass() {
     const measurement = state.staticMeasurement;
+    const mappingMatches = !live || (measurement?.mappingVersion && measurement.mappingVersion === forceStream.mappingVersion);
     if (staticId && measurement?.fileId === staticId
         && measurement.folder === (live ? config.folder : "")
-        && measurement.quietSeconds >= 1 && Number.isFinite(measurement.mass)) {
+        && mappingMatches && measurement.quietSeconds >= 1 && Number.isFinite(measurement.mass)) {
+      config = {...config, massMappingVersion: measurement.mappingVersion || "simulation", massStaticId: staticId};
       applyStaticMass(measurement.mass);
     }
   }
@@ -366,7 +369,28 @@
     const measurement = state.staticMeasurement;
     return Boolean(staticId && measurement?.fileId === staticId
       && measurement.folder === (live ? config.folder : "")
+      && (!live || (measurement.mappingVersion && measurement.mappingVersion === forceStream.mappingVersion
+        && config.massMappingVersion === forceStream.mappingVersion && config.massStaticId === staticId))
       && measurement.quietSeconds >= 1 && Number.isFinite(measurement.mass));
+  }
+  function clearStaticMass(preserveMeasurement = false) {
+    if (!preserveMeasurement) state.staticMeasurement = null;
+    config = {...config, mass: "", massMappingVersion: "", massStaticId: ""};
+    write("config", config);
+    const field = $("settings-form").elements.namedItem("mass");
+    if (field) field.value = "";
+  }
+  function reconcileStaticMass() {
+    const measurement = state.staticMeasurement;
+    const folder = live ? config.folder : "";
+    const knownMapping = !live || Boolean(forceStream.mappingVersion);
+    if (measurement && (measurement.folder !== folder || measurement.fileId !== staticId
+        || !measurement.mappingVersion || (live && knownMapping && measurement.mappingVersion !== forceStream.mappingVersion))) {
+      clearStaticMass();
+    } else if (live && config.mass && knownMapping && (!measurement || !measurement.mappingVersion
+        || config.massMappingVersion !== forceStream.mappingVersion || config.massStaticId !== staticId)) {
+      clearStaticMass();
+    }
   }
   function selectTask(task) {
     showingStatic = false;
@@ -429,9 +453,10 @@
       : (active ? "Simulating capture" : "Simulation");
     $("capture-status").dataset.running = String(Boolean(active));
     $("force-monitor").hidden = !live;
-    const streamError = forceStream.error || "";
+    const streamError = forceStream.error || (forceStream.state === "mapping-error" ? forceStream.mappingError : "");
     $("force-status").textContent = !live ? "Simulation" : forceStream.state === "streaming"
       ? "Streaming · " + (forceStream.forceRate ? Math.round(forceStream.forceRate).toLocaleString() + " Hz" : "live") + " · Nexus System active"
+      : forceStream.state === "mapping-error" ? "Force plates not mapped · " + streamError
       : forceStream.state === "no-force-data"
         ? "Nexus frames " + (forceStream.frameRate ? Math.round(forceStream.frameRate) + " Hz" : "live") +
           " · " + forceStream.plateCount + " force plates listed · no force samples"
@@ -474,7 +499,8 @@
     $("settings-button").disabled = locked;
     $("new-session").disabled = locked;
     $("static-trial").disabled = busy || Boolean(active && !staticActive);
-    $("static-trial").textContent = staticActive ? "Stop static trial" : staticId ? "Static trial · saved" : "Static trial";
+    $("static-trial").textContent = staticActive ? "Stop static trial" : staticId
+      ? hasVerifiedStaticMass() ? "Static trial · mass ready" : "Static trial · repeat needed" : "Static trial";
     $("task-position").textContent = staticView ? "Session setup" : "Task " + (state.order.indexOf(key) + 1) + " of " + state.order.length;
     $("task-title").textContent = staticView ? "Static trial" : task.title;
     $("trial-id").textContent = staticView ? staticTrial : trial;
@@ -500,10 +526,15 @@
       ? unanticipatedAttemptCount() + " attempts · continue until four right cuts, then finish"
       : done + " of 20 reps recorded";
     $("progress-bar").value = done;
-    $("static-requirement").hidden = staticView || Boolean(staticId);
+    $("static-requirement").hidden = staticView || (!live ? Boolean(staticId) : hasVerifiedStaticMass());
+    if (live && !staticView && !hasVerifiedStaticMass()) {
+      $("static-requirement").textContent = staticId
+        ? "Repeat static01 with one foot on FP3 and one on FP4. Tasks unlock after the 1 second quiet-standing body mass is verified against this Nexus mapping."
+        : "Record and save static01 on FP3 + FP4 before starting the tasks.";
+    }
     $("start").hidden = staticView;
     const repResult = state.results[trial];
-    $("start").disabled = locked || !staticId || (live && !connected) || Boolean(repResult) ||
+    $("start").disabled = locked || !staticId || (live && (!connected || !hasVerifiedStaticMass())) || Boolean(repResult) ||
       (key === "unanticipatedCODR" && state.unanticipatedFinished);
     const retryStaticAvailable = staticView && !staticActive && Boolean(staticId) && !hasVerifiedStaticMass();
     const retryRepAvailable = !staticView && Boolean(repResult) && !usableResult(key, repResult);
@@ -538,7 +569,9 @@
           ? "Nexus saved static01 with optical marker and device data. The combined FP3 and FP4 mass was filled into Nexus setup from 1 second of quiet standing."
           : "Nexus saved the device file for static01. Check the optical marker file in Nexus. The combined FP3 and FP4 mass was filled into Nexus setup from 1 second of quiet standing.";
       } else if (staticId) {
-        note = "static01 is saved, but no body mass verified from 1 second of quiet standing is available. Use Repeat static trial to capture a fresh quiet-standing window; Nexus keeps the repeat as static01_retryNN.";
+        note = forceStream.mappingReady === false
+          ? "Nexus force plates are not mapped to FP1–FP4 for this session. Check the selected Nexus session folder and its .system metadata in Nexus setup, then repeat the static trial."
+          : "static01 is saved, but no body mass verified from 1 second of quiet standing on mapped FP3 + FP4 is available. Use Repeat static trial; Nexus keeps the repeat as static01_retryNN.";
       }
       $("feedback-note").textContent = [note, verified && measurement.warning].filter(Boolean).join(" ");
       return;
@@ -568,13 +601,18 @@
           (same ? "Same as" : better ? "Better than" : "Worse than") + ' previous rep">' + arrow + '</span>' : "";
       const delta = task === tasks.jumpcut90 && difference !== null
         ? (difference > 0 ? "+" : "") + difference.toFixed(digits) + " " + unit + " vs previous rep" : "";
-      return '<article class="metric"><h3>' + title + '</h3><div class="measure"><b>' +
+      const metricTitle = isCOD && metric === "impulse" && Number.isInteger(result?.values?.plate)
+        ? title + " · FP" + result.values.plate : title;
+      return '<article class="metric"><h3>' + metricTitle + '</h3><div class="measure"><b>' +
         (Number.isFinite(value) ? value.toFixed(digits) : "—") + '</b>' + trend + '<span>' + unit +
         '</span></div><p class="delta">' + delta + '</p></article>';
     }).join("");
     if (key === "fwdhop") renderHopFeedback(result);
+    const selectedCutPlate = Number.isInteger(result?.values?.plate) ? result.values.plate : null;
     const feedbackNote = result?.warning || (isCOD
-      ? "Magnitude of net FP3 horizontal impulse along " + config.codHeading + "° from global +X, from contact to toe-off."
+      ? (selectedCutPlate ? "FP" + selectedCutPlate + " had the larger horizontal cut impulse of FP3 and FP4. Magnitude of net horizontal impulse along "
+        + config.codHeading + "° from global +X, from contact to toe-off."
+        : "Comparing FP3 and FP4 contact activity; the stronger plate supplies the 45° cut impulse.")
       : task.note);
     const unanticipatedNote = key === "unanticipatedCODR"
       ? "Attempts continue as 01, 02, 03 … until you finish after four correct right cuts."
@@ -618,22 +656,17 @@
   }
   function rememberStatic(result) {
     if (!staticId || !result?.saved || (result.repTrial || result.trial) !== staticTrial || result.staticId !== staticId) return;
+    const mappingVersion = live ? result.mappingVersion : "simulation";
+    if (!mappingVersion || (live && mappingVersion !== forceStream.mappingVersion)) return;
     const folder = live ? config.folder : "";
-    const sameFile = state.staticMeasurement?.fileId === staticId && state.staticMeasurement.folder === folder;
     const massWindowSeconds = result.values?.massWindowSeconds;
     const mass = Number.isFinite(result.values?.mass) && massWindowSeconds >= 1 ? result.values.mass : null;
-    if (!sameFile || mass !== null) {
-      state.staticMeasurement = {
-        plates: 34, fileId: staticId, folder,
-        mass: mass !== null ? mass : sameFile ? state.staticMeasurement.mass : null,
-        quietSeconds: mass !== null ? massWindowSeconds : sameFile ? state.staticMeasurement.quietSeconds : null,
-        warning: result.warning
-      };
-      if (state.staticMeasurement.quietSeconds >= 1 && Number.isFinite(state.staticMeasurement.mass)) {
-        applyStaticMass(state.staticMeasurement.mass);
-      }
-      else if (!sameFile) applyStaticMass(null);
-    }
+    state.staticMeasurement = {plates: 34, fileId: staticId, folder, mappingVersion, mass,
+      quietSeconds: mass === null ? null : massWindowSeconds, warning: result.warning};
+    if (mass !== null) {
+      config = {...config, massMappingVersion: mappingVersion, massStaticId: staticId};
+      applyStaticMass(mass);
+    } else clearStaticMass(true);
     persist();
   }
   async function sync(configure = false) {
@@ -641,7 +674,7 @@
     syncPending = true;
     const version = actionVersion;
     try {
-      if (configure) await api("configure", {host: config.host});
+      if (configure) await api("configure", {host: config.host, folder: config.folder});
       const status = await api("status", {folder: config.folder});
       if (version !== actionVersion) return;
       forceStream = status.stream || {state: "connecting", plates: []};
@@ -649,6 +682,7 @@
       staticId = status.staticId || null;
       staticOptical = status.staticOptical;
       rememberStatic(status.last);
+      reconcileStaticMass();
       fillStaticMass();
       record(status.last, false);
       const previousActive = active;
@@ -675,7 +709,7 @@
   }
   async function start(isStatic = false, retry = false) {
     if (busy || active) return;
-    if (!isStatic && !staticId) return;
+    if (!isStatic && (!staticId || (live && !hasVerifiedStaticMass()))) return;
     if (live && !config.folder) {
       openSettings();
       return;
@@ -813,6 +847,7 @@
       staticId = result.staticId || null;
       staticOptical = result.staticOptical;
       forceStream = result.stream || forceStream;
+      reconcileStaticMass();
       write("config", config);
       $("settings-dialog").close();
       message("Setup saved. Confirm the active Nexus System and arm capture before starting.");
@@ -889,11 +924,12 @@
     state.ignored = ignored;
     staticId = null;
     staticOptical = false;
+    clearStaticMass();
     showingStatic = false;
     persist();
     message(live ? "Select the new participant session folder in Nexus setup." : "");
     if (live) {
-      config = {...config, folder: "", mass: ""};
+      config = {...config, folder: "", mass: "", massMappingVersion: "", massStaticId: ""};
       write("config", config);
     }
     render();

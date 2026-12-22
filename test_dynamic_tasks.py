@@ -10,8 +10,10 @@ from nexus_app import (
     NexusSession,
     force_options,
     hop_uncertainty_options,
+    map_datastream_plate_names,
+    nexus_force_plate_metadata,
+    nexus_plate_mapping_version,
     nexus_plate_heading,
-    nexus_plate_id_for_datastream_index,
     resolve_trigger_address,
     send_trigger,
 )
@@ -45,15 +47,29 @@ class MetricsTests(unittest.TestCase):
             with self.subTest(task=task):
                 settings = force_options(task, {"cutHeading": 90, "cutPlate": 2})
                 self.assertEqual((settings["plate"], settings["heading"]), (3, 45))
+                self.assertEqual(settings["candidatePlates"], [3, 4])
                 for sign in (-1, 1):
                     with self.subTest(force_sign=sign):
-                        vectors = self.trace(off, (0.2, (sign * 100, sign * 100, 900)), off)
-                        values = feedback(task, {1: [(0, 0, 0)], 3: vectors}, self.hz, settings)
+                        fp3 = self.trace(off, (0.2, (sign * 100, sign * 100, 900)), off)
+                        fp4 = self.trace(off, (0.2, (sign * 50, sign * 50, 700)), off)
+                        values = feedback(task, {1: [(0, 0, 0)], 3: fp3, 4: fp4}, self.hz, settings)
                         self.assertAlmostEqual(values["impulse"], 20 * 2 ** 0.5, delta=0.1)
                         self.assertAlmostEqual(values["gct"], 200, delta=0.5)
+                        self.assertEqual(values["plate"], 3)
         jump_cut = force_options("jumpcut90", {"codHeading": 45})
         self.assertEqual(jump_cut["heading"], 90)
-        self.assertAlmostEqual(feedback("jumpcut90", {3: vectors}, self.hz, jump_cut)["impulse"], 20, delta=0.1)
+        jump_vectors = self.trace(off, (0.2, (100, 100, 900)), off)
+        self.assertAlmostEqual(feedback("jumpcut90", {3: jump_vectors}, self.hz, jump_cut)["impulse"], 20, delta=0.1)
+
+    def test_cod_uses_the_fp4_with_larger_horizontal_contact_impulse(self):
+        off = (0.25, (0, 0, 0))
+        fp3 = self.trace(off, (0.2, (80, 80, 700)), off)
+        fp4 = self.trace(off, (0.2, (150, 150, 1000)), off)
+        values = feedback("anticipatedCODR", {3: fp3, 4: fp4}, self.hz,
+                          force_options("anticipatedCODR", {}))
+        self.assertEqual(values["plate"], 4)
+        self.assertAlmostEqual(values["impulse"], 30 * 2 ** 0.5, delta=0.1)
+        self.assertAlmostEqual(values["gct"], 200, delta=0.5)
 
     def test_mass_sums_quiet_weight_on_fp3_and_fp4(self):
         one_second = self.trace((1.0, (0, 0, 30 * G)))
@@ -167,6 +183,20 @@ class CaptureTests(unittest.TestCase):
         stream.begin_capture.return_value = hz
         stream.end_capture.return_value = ({3: [(0, 0, 30 * G)] * hz, 4: [(0, 0, 40 * G)] * hz}, hz, "")
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
+            root = ET.Element("System")
+            mapping = {29: 4, 26: 3, 28: 1, 27: 2}
+            positions = {1: (-0.3, 2.252), 2: (-0.3, 1.351),
+                         3: (-0.3, 0.45), 4: (0.3, 0.45)}
+            for device_id, plate in mapping.items():
+                item = ET.SubElement(root, "ParamList")
+                for name, value in (("UserID", plate - 1), ("DeviceID", device_id),
+                                    ("DeviceCategory", "Force Plate"),
+                                    ("StandardPosition_X", positions[plate][0]),
+                                    ("StandardPosition_Y", positions[plate][1])):
+                    ET.SubElement(item, "Param", name=name, value=str(value))
+            ET.ElementTree(root).write(Path(folder) / "static01.system")
+            device_to_plate, _ = nexus_force_plate_metadata(folder)
+            mapping_version = nexus_plate_mapping_version(device_to_plate)
             config = {"folder": folder}
             cut = {"task": "anticipatedCODR", "rep": 1, "config": config}
             static = {"task": "static01", "config": config}
@@ -182,6 +212,7 @@ class CaptureTests(unittest.TestCase):
             self.assertTrue(static_result["saved"])
             self.assertAlmostEqual(static_result["values"]["mass"], 70)
             self.assertEqual(static_result["values"]["massWindowSeconds"], 1.0)
+            self.assertEqual(static_result["mappingVersion"], mapping_version)
             self.assertFalse(static_result["staticOptical"])
             self.assertEqual(NexusSession().status(folder)["staticId"], static_result["staticId"])
             self.assertEqual(session.start(static)["staticId"], static_result["staticId"])
@@ -193,14 +224,18 @@ class CaptureTests(unittest.TestCase):
             self.assertTrue(static_retry_result["saved"])
             self.assertEqual(static_retry_result["repTrial"], "static01")
             self.assertEqual(static_retry_result["values"]["massWindowSeconds"], 1.0)
+            self.assertEqual(static_retry_result["staticTrialName"], "static01_retry01")
+            config.update(mass=70, massMappingVersion=static_retry_result["mappingVersion"],
+                          massStaticId=static_retry_result["staticId"])
             self.assertIsNone(session.status(other)["staticId"])
             with self.assertRaisesRegex(ValueError, "Record and save static01"):
                 session.start({**cut, "config": {"folder": other}})
 
             started = session.start(cut)
             self.assertEqual(started["trial"], "anticipatedCODR_01")
-            stream.wait_ready.assert_called_once_with({3})
-            stream.begin_capture.assert_called_with({3})
+            stream.wait_ready.assert_any_call({3, 4})
+            stream.wait_ready.assert_called_with({3, 4})
+            stream.begin_capture.assert_called_with({3, 4})
             vectors = [(0, 0, 0)] * 500 + [(100, 100, 900)] * 400 + [(0, 0, 0)] * 500
             stream.end_capture.return_value = ({3: vectors}, hz, "")
             Path(folder, "anticipatedCODR_01.x2d").write_bytes(b"Synthetic optical data")
@@ -253,23 +288,45 @@ class CaptureTests(unittest.TestCase):
                 session.start({"task": "unanticipatedCODR", "rep": 1, "config": config})
         trigger.assert_not_called()
 
+    @patch("nexus_app.ForceStream")
+    @patch("nexus_app.send_trigger")
+    def test_static_requires_nexus_device_mapping_before_trigger(self, trigger, stream_factory):
+        session = NexusSession()
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(FeedbackError, "force-plate mapping is missing"):
+                session.start({"task": "static01", "config": {"folder": folder}})
+        trigger.assert_not_called()
+        stream_factory.return_value.begin_capture.assert_not_called()
+
 
 class NexusMappingTests(unittest.TestCase):
-    def test_datastream_indices_map_to_nexus_physical_plate_labels(self):
-        self.assertEqual([nexus_plate_id_for_datastream_index(index) for index in range(4)], [4, 3, 1, 2])
+    def test_datastream_device_ids_map_to_current_nexus_physical_plate_labels(self):
+        mapping = {29: 4, 26: 3, 28: 1, 27: 2}
+        plates, source, error = map_datastream_plate_names(
+            ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], mapping
+        )
+        self.assertEqual(plates, (3, 2, 1, 4))
+        self.assertEqual(source, "Nexus DeviceID and UserID")
+        self.assertEqual(error, "")
+
+    def test_direct_nexus_force_plate_names_are_kept(self):
+        plates, _, error = map_datastream_plate_names(["FP3", "AMTI #2", "Force Plate 1", "FP4"], {})
+        self.assertEqual(plates, (3, 2, 1, 4))
+        self.assertEqual(error, "")
 
     def test_hop_heading_uses_nexus_fp1_to_fp3_positions(self):
         with tempfile.TemporaryDirectory() as folder:
             root = ET.Element("System")
-            for user_id, x, y in ((0, -0.3, 2.252), (1, -0.3, 1.351),
-                                  (2, -0.3, 0.45), (3, 0.3, 0.45)):
+            for user_id, device_id, x, y in ((0, 28, -0.3, 2.252), (1, 27, -0.3, 1.351),
+                                             (2, 26, -0.3, 0.45), (3, 29, 0.3, 0.45)):
                 item = ET.SubElement(root, "ParamList")
-                for name, value in (("UserID", user_id), ("DeviceCategory", "Force Plate"),
+                for name, value in (("UserID", user_id), ("DeviceID", device_id),
+                                    ("DeviceCategory", "Force Plate"),
                                     ("StandardPosition_X", x), ("StandardPosition_Y", y)):
                     ET.SubElement(item, "Param", name=name, value=str(value))
             ET.ElementTree(root).write(Path(folder) / "static01.system")
+            self.assertEqual(nexus_force_plate_metadata(folder)[0], {28: 1, 27: 2, 26: 3, 29: 4})
             self.assertAlmostEqual(nexus_plate_heading(folder, 1, 3), -90)
-        self.assertEqual(nexus_plate_id_for_datastream_index(4), 5)
 
     def test_loopback_routes_to_nexus_bound_local_interface(self):
         with patch("nexus_app.local_udp_listener_addresses", return_value=["192.168.10.1"]):

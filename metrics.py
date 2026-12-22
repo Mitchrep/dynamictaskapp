@@ -90,6 +90,8 @@ def feedback(task, samples, hz, settings):
     plate = settings["plate"]
     landing = settings.get("landing") or plate
     threshold = settings["threshold"]
+    if task in COD_TASKS:
+        return cutting_feedback(samples, hz, settings, settings.get("candidatePlates", (plate,)))
     takeoff_vectors = samples[plate]
     vertical = [fz for _, _, fz in takeoff_vectors]
     contacts = phases(vertical, hz, threshold)
@@ -108,13 +110,43 @@ def feedback(task, samples, hz, settings):
                     and not air.contact):
                 shear = project(takeoff_vectors, settings["heading"])
                 impulse = integrate(shear, hz, plant.start, plant.end)
-                if task in COD_TASKS:
-                    impulse = abs(impulse)
                 return {"impulse": impulse,
                         "gct": 1000 * (plant.end - plant.start)}
         raise FeedbackError("Need a complete plant and push-off on the cut plate.")
 
     return forward_hop(takeoff_vectors, samples[landing], vertical, contacts, hz, settings)
+
+
+def cutting_feedback(samples, hz, settings, candidate_plates):
+    """Use the more active FP3/FP4 contact for the cut impulse and its contact time."""
+    threshold = settings["threshold"]
+    heading = settings["heading"]
+    candidates = []
+    for plate in candidate_plates:
+        vectors = samples.get(plate)
+        if not vectors:
+            continue
+        vertical = [fz for _, _, fz in vectors]
+        contact_phases = phases(vertical, hz, threshold)
+        for plant, air in zip(contact_phases, contact_phases[1:]):
+            if not (plant.contact and plant.start > 0
+                    and plant.end - plant.start >= MIN_CONTACT and not air.contact):
+                continue
+            shear = project(vectors, heading)
+            impulse = integrate(shear, hz, plant.start, plant.end)
+            activity = abs(impulse)
+            first = max(0, min(len(vertical) - 1, int(plant.start * hz)))
+            last = max(first + 1, min(len(vertical), ceil(plant.end * hz)))
+            peak_vertical = max(vertical[first:last])
+            candidates.append((activity, peak_vertical, plate, impulse, plant))
+    if not candidates:
+        plates = ", ".join(f"FP{plate}" for plate in candidate_plates)
+        raise FeedbackError(f"Need a complete plant and push-off on {plates}.")
+    activity, _, plate, impulse, plant = max(candidates, key=lambda item: (item[0], item[1]))
+    if activity <= 0:
+        raise FeedbackError("Cutting shear was too small to identify an active force plate.")
+    return {"impulse": activity, "gct": 1000 * (plant.end - plant.start),
+            "plate": plate, "horizontalImpulse": activity}
 
 
 def forward_hop(launch, landing, vertical, contacts, hz, settings):

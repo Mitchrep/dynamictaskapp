@@ -14,6 +14,7 @@ from nexus_app import (
     nexus_force_plate_metadata,
     nexus_plate_mapping_version,
     nexus_plate_heading,
+    static_file_status,
     resolve_trigger_address,
     send_trigger,
 )
@@ -36,10 +37,14 @@ class MetricsTests(unittest.TestCase):
         self.assertAlmostEqual(values["height"], 100 * G / 32, delta=0.05)
 
     def test_cut_integrates_signed_force_and_reports_contact_time(self):
-        vectors = self.trace((0.3, (0, 0, 0)), (0.2, (90, -250, 900)), (0.3, (0, 0, 0)))
-        values = feedback("jumpcut90", {1: vectors}, self.hz, self.settings(heading=90))
+        vectors = self.trace((0.5, (0, 0, G * 70)), (0.2, (0, 0, 0)),
+                             (0.2, (90, -250, 900)), (0.3, (0, 0, 0)))
+        values = feedback("jumpcut90", {1: vectors, 2: self.trace(
+            (1.2, (0, 0, 0)))}, self.hz,
+            {**self.settings(heading=90), "platePositions": {1: (0, 1), 2: (0, 0)}})
         self.assertAlmostEqual(values["impulse"], -50, delta=0.1)
         self.assertAlmostEqual(values["gct"], 200, delta=0.5)
+        self.assertEqual(values["plate"], 1)
 
     def test_both_cod_tasks_use_physical_fp3_and_the_45_degree_heading(self):
         off = (0.25, (0, 0, 0))
@@ -58,7 +63,8 @@ class MetricsTests(unittest.TestCase):
                         self.assertEqual(values["plate"], 3)
         jump_cut = force_options("jumpcut90", {"codHeading": 45})
         self.assertEqual(jump_cut["heading"], 90)
-        jump_vectors = self.trace(off, (0.2, (100, 100, 900)), off)
+        jump_vectors = self.trace((0.5, (0, 0, G * 70)), (0.2, (0, 0, 0)),
+                                  (0.2, (0, 100, 900)), (0.3, (0, 0, 0)))
         self.assertAlmostEqual(feedback("jumpcut90", {3: jump_vectors}, self.hz, jump_cut)["impulse"], 20, delta=0.1)
 
     def test_cod_uses_the_fp4_with_larger_horizontal_contact_impulse(self):
@@ -96,16 +102,34 @@ class MetricsTests(unittest.TestCase):
         with self.assertRaisesRegex(FeedbackError, "lands"):
             feedback("fwdhop", {1: launch}, self.hz, self.settings())
 
-    def test_forward_hop_uses_fp1_takeoff_and_fp3_landing(self):
+    def test_forward_hop_detects_quiet_start_and_largest_landing_impulse(self):
         quiet = (0.5, (4, 0, G * 70))
         push = (0.2, (0, -700, 950))
         air = (0.4, (0, 0, 0))
-        landing = self.trace((1.1, (0, 0, 0)), (0.2, (0, 0, 900)))
+        launch = self.trace(quiet, push, air, (0.2, (0, 0, 0)))
+        fp3 = self.trace((1.1, (0, 0, 0)), (0.2, (0, 0, 450)))
+        fp4 = self.trace((1.1, (0, 0, 0)), (0.2, (0, 0, 900)))
         settings = force_options("fwdhop", {})
-        self.assertEqual((settings["plate"], settings["landing"]), (1, 3))
-        values = feedback("fwdhop", {1: self.trace(quiet, push, air, (0.2, (0, 0, 0))), 3: landing},
-                          self.hz, settings)
+        self.assertIsNone(settings["plate"])
+        self.assertIsNone(settings["landing"])
+        settings["platePositions"] = {2: (0, 1), 3: (1, 0), 4: (0, 0)}
+        values = feedback("fwdhop", {1: self.trace((1.3, (0, 0, 0))),
+                                     2: launch, 3: fp3, 4: fp4}, self.hz, settings)
         self.assertAlmostEqual(values["distance"], 80, delta=0.2)
+        self.assertEqual(values["takeoffPlate"], 2)
+        self.assertEqual(values["landingPlate"], 4)
+
+    def test_jumpcut_uses_quiet_start_plate_instead_of_fixed_fp3(self):
+        quiet = self.trace((0.5, (0, 0, G * 70)))
+        air = self.trace((0.2, (0, 0, 0)))
+        cut = self.trace((0.2, (0, 100, 900)))
+        off = self.trace((0.3, (0, 0, 0)))
+        values = feedback("jumpcut90", {1: self.trace((1.2, (0, 0, 0))),
+                                        2: quiet + air + cut + off},
+                          self.hz, {**force_options("jumpcut90", {}),
+                                    "platePositions": {1: (0, 1), 2: (0, 0)}})
+        self.assertEqual(values["plate"], 2)
+        self.assertAlmostEqual(values["impulse"], 20, delta=0.1)
 
     def test_forward_hop_fallback_heading_points_from_fp1_to_fp3(self):
         settings = force_options("fwdhop", {})
@@ -257,11 +281,15 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(retry_result["repTrial"], "anticipatedCODR_01")
             unanticipated = {"task": "unanticipatedCODR", "rep": 5, "config": config}
             extra_attempt = session.start(unanticipated)
-            self.assertEqual(extra_attempt["trial"], "unanticipatedCODR_05")
-            Path(folder, "unanticipatedCODR_05.x2d").write_bytes(b"Saved fifth unanticipated attempt")
-            extra_result = session.stop()
+            self.assertEqual(extra_attempt["trial"], "unanticipatedCOD_05")
+            Path(folder, "unanticipatedCOD_05.x2d").write_bytes(b"Saved fifth unanticipated attempt")
+            with self.assertRaisesRegex(ValueError, "Choose L or R"):
+                session.stop()
+            extra_result = session.stop({"cutDirection": "L"})
             self.assertTrue(extra_result["saved"])
-            self.assertEqual(extra_result["trial"], "unanticipatedCODR_05")
+            self.assertEqual(extra_result["trial"], "unanticipatedCOD_05")
+            self.assertEqual(extra_result["repTrial"], "unanticipatedCODR_05")
+            self.assertEqual(extra_result["cutDirection"], "L")
             with self.assertRaisesRegex(ValueError, "attempt 01–9999"):
                 session.start({"task": "anticipatedCODR", "rep": 5, "config": config})
         self.assertEqual([call.args[:2] for call in trigger.call_args_list], [
@@ -269,9 +297,50 @@ class CaptureTests(unittest.TestCase):
             ("Start", "static01_retry01"), ("Stop", "static01_retry01"),
             ("Start", "anticipatedCODR_01"), ("Stop", "anticipatedCODR_01"),
             ("Start", "anticipatedCODR_01_retry02"), ("Stop", "anticipatedCODR_01_retry02"),
-            ("Start", "unanticipatedCODR_05"), ("Stop", "unanticipatedCODR_05"),
+            ("Start", "unanticipatedCOD_05"), ("Stop", "unanticipatedCOD_05"),
         ])
         self.assertIsNone(trigger.call_args_list[0].args[-1])
+
+    @patch("nexus_app.ForceStream")
+    @patch("nexus_app.local_udp_listener_addresses", return_value=["127.0.0.1"])
+    @patch("nexus_app.send_trigger")
+    def test_dynamic_plate_tasks_capture_all_four_nexus_force_plates(self, trigger, _listeners, stream_factory):
+        session = NexusSession()
+        stream = stream_factory.return_value
+        stream.begin_capture.return_value = 2000
+        stream.end_capture.return_value = ({}, 2000, "")
+        with tempfile.TemporaryDirectory() as folder:
+            root = ET.Element("System")
+            mapping = {29: 4, 26: 3, 28: 1, 27: 2}
+            positions = {1: (-0.3, 2.252), 2: (-0.3, 1.351),
+                         3: (-0.3, 0.45), 4: (0.3, 0.45)}
+            for device_id, plate in mapping.items():
+                item = ET.SubElement(root, "ParamList")
+                for name, value in (("UserID", plate - 1), ("DeviceID", device_id),
+                                    ("DeviceCategory", "Force Plate"),
+                                    ("StandardPosition_X", positions[plate][0]),
+                                    ("StandardPosition_Y", positions[plate][1])):
+                    ET.SubElement(item, "Param", name=name, value=str(value))
+            ET.ElementTree(root).write(Path(folder) / "static01.system")
+            Path(folder, "static01.x1d").write_bytes(b"Saved static device data")
+            static = static_file_status(Path(folder))
+            version = nexus_plate_mapping_version(mapping)
+            config = {"folder": folder, "mass": 70,
+                      "massStaticId": static["staticId"], "massMappingVersion": version}
+
+            for task in ("fwdhop", "jumpcut90"):
+                started = session.start({"task": task, "rep": 1, "config": config})
+                self.assertEqual(started["trial"], task + "_01")
+                stream.wait_ready.assert_called_with({1, 2, 3, 4})
+                stream.begin_capture.assert_called_with({1, 2, 3, 4})
+                Path(folder, task + "_01.x2d").write_bytes(b"Synthetic optical capture")
+                result = session.stop()
+                self.assertTrue(result["saved"])
+
+        self.assertEqual([call.args[:2] for call in trigger.call_args_list], [
+            ("Start", "fwdhop_01"), ("Stop", "fwdhop_01"),
+            ("Start", "jumpcut90_01"), ("Stop", "jumpcut90_01"),
+        ])
 
     @patch("nexus_app.ForceStream")
     @patch("nexus_app.send_trigger")

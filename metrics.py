@@ -1,7 +1,7 @@
 """Feedback calculations for one force-plate trial. Times are in seconds."""
 
 from itertools import groupby
-from math import ceil, cos, radians, sin
+from math import atan2, ceil, cos, degrees, radians, sin
 from statistics import mean, median
 from typing import NamedTuple
 
@@ -87,11 +87,16 @@ def static_body_mass(fp3, fp4, hz):
 def feedback(task, samples, hz, settings):
     if not samples:
         raise FeedbackError("No force samples were recorded.")
-    plate = settings["plate"]
-    landing = settings.get("landing") or plate
     threshold = settings["threshold"]
     if task in COD_TASKS:
-        return cutting_feedback(samples, hz, settings, settings.get("candidatePlates", (plate,)))
+        return cutting_feedback(samples, hz, settings, settings.get("candidatePlates", (3, 4)))
+
+    plate = settings["plate"]
+    if task in {"fwdhop", "jumpcut90"}:
+        plate = quiet_standing_plate(samples, hz, threshold)
+        settings = {**settings, "plate": plate}
+    landing = settings.get("landing") or plate
+
     takeoff_vectors = samples[plate]
     vertical = [fz for _, _, fz in takeoff_vectors]
     contacts = phases(vertical, hz, threshold)
@@ -111,10 +116,31 @@ def feedback(task, samples, hz, settings):
                 shear = project(takeoff_vectors, settings["heading"])
                 impulse = integrate(shear, hz, plant.start, plant.end)
                 return {"impulse": impulse,
-                        "gct": 1000 * (plant.end - plant.start)}
+                        "gct": 1000 * (plant.end - plant.start), "plate": plate}
         raise FeedbackError("Need a complete plant and push-off on the cut plate.")
 
-    return forward_hop(takeoff_vectors, samples[landing], vertical, contacts, hz, settings)
+    return forward_hop(plate, samples, hz, settings)
+
+
+def quiet_standing_plate(samples, hz, threshold):
+    """Select the most heavily loaded plate with a stable opening standing baseline."""
+    quiet = ceil(0.40 * hz)
+    candidates = []
+    for plate, vectors in samples.items():
+        if len(vectors) < quiet:
+            continue
+        baseline_vectors = vectors[:quiet]
+        baseline = tuple(map(mean, zip(*baseline_vectors)))
+        if (baseline[2] >= max(100.0, threshold * 2)
+                and min(vector[2] for vector in baseline_vectors) >= threshold
+                and is_quiet_standing(baseline_vectors, baseline)):
+            candidates.append((baseline[2], int(plate)))
+    if not candidates:
+        raise FeedbackError(
+            "Could not identify a quiet-standing start plate from the first 0.4 s on FP1–FP4. "
+            "Begin the capture while the athlete is still on one plate."
+        )
+    return max(candidates)[1]
 
 
 def cutting_feedback(samples, hz, settings, candidate_plates):
@@ -149,7 +175,10 @@ def cutting_feedback(samples, hz, settings, candidate_plates):
             "plate": plate, "horizontalImpulse": activity}
 
 
-def forward_hop(launch, landing, vertical, contacts, hz, settings):
+def forward_hop(takeoff_plate, samples, hz, settings):
+    launch = samples[takeoff_plate]
+    vertical = [fz for _, _, fz in launch]
+    contacts = phases(vertical, hz, settings["threshold"])
     quiet = ceil(0.40 * hz)
     if len(launch) <= quiet or not contacts or not contacts[0].contact or contacts[0].start > 0:
         raise FeedbackError("Start the capture with the athlete standing still on the takeoff plate.")
@@ -162,29 +191,47 @@ def forward_hop(launch, landing, vertical, contacts, hz, settings):
                 if not phase.contact and phase.end - phase.start >= MIN_FLIGHT), None)
     if air is None or air.start <= quiet / hz:
         raise FeedbackError("A takeoff after the standing baseline could not be detected.")
-    if landing is launch:
-        touchdown = air.end if air is not contacts[-1] else None
-    else:
-        land_vertical = [fz for _, _, fz in landing]
-        land_phases = phases(land_vertical, hz, settings["threshold"])
-        if any(phase.contact and phase.start < air.start + MIN_FLIGHT for phase in land_phases):
-            raise FeedbackError("The landing plate was loaded before the hop landing.")
-        candidates = [phase.start for phase in land_phases if phase.contact]
-        touchdown = candidates[0] if candidates else None
-        if touchdown is not None and air.end < touchdown:
-            raise FeedbackError("The takeoff plate was contacted again before landing.")
-    if touchdown is None:
-        raise FeedbackError("Keep recording until the athlete lands on the selected landing plate.")
+
+    # Detect touchdown on any streamed plate, then choose the plate with the
+    # largest positive vertical impulse in its first 200 ms of contact.
+    candidates = []
+    for plate, vectors in samples.items():
+        plate_vertical = [fz for _, _, fz in vectors]
+        for contact in phases(plate_vertical, hz, settings["threshold"]):
+            if not contact.contact or contact.start < air.start + MIN_FLIGHT:
+                continue
+            end = min(contact.end, contact.start + 0.20)
+            if end - contact.start < MIN_CONTACT:
+                continue
+            impulse = integrate([max(0.0, fz) for fz in plate_vertical], hz,
+                                contact.start, end)
+            candidates.append((impulse, -contact.start, int(plate), contact.start, plate_vertical))
+    if not candidates:
+        raise FeedbackError("Keep recording until the athlete lands on one of FP1–FP4.")
+    landing_impulse, _, landing_plate, touchdown, land_vertical = max(candidates)
+    if landing_impulse <= 0:
+        raise FeedbackError("A positive landing impulse could not be identified on FP1–FP4.")
+
     flight = touchdown - air.start
-    net_forces = project([(x - bx, y - by, z) for x, y, z in launch], settings["heading"])
+    heading = settings.get("heading", -90)
+    positions = settings.get("platePositions", {})
+    takeoff_position = positions.get(takeoff_plate, positions.get(str(takeoff_plate)))
+    landing_position = positions.get(landing_plate, positions.get(str(landing_plate)))
+    if takeoff_position and landing_position:
+        dx = float(landing_position[0]) - float(takeoff_position[0])
+        dy = float(landing_position[1]) - float(takeoff_position[1])
+        if (dx * dx + dy * dy) > 1e-12:
+            heading = degrees(atan2(dy, dx))
+    net_forces = project([(x - bx, y - by, z) for x, y, z in launch], heading)
     mass = settings.get("mass") or weight / G
     start = (quiet - 1) / hz
     velocity = integrate(net_forces, hz, start, air.start) / mass
     if velocity <= 0:
-        raise FeedbackError("Forward takeoff velocity is zero or negative. Check the hop heading.")
-    land_vertical = vertical if landing is launch else land_vertical
+        raise FeedbackError("Forward takeoff velocity is zero or negative. Check Nexus plate positions and hop direction.")
     return {
         "distance": 100 * velocity * flight, "flight": 1000 * flight,
+        "takeoffPlate": takeoff_plate, "landingPlate": landing_plate,
+        "landingImpulse": landing_impulse, "heading": heading,
         "uncertainty": hop_uncertainty(
             net_forces, vertical, land_vertical, hz, start, air.start, touchdown,
             mass, weight, settings,

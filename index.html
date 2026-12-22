@@ -179,13 +179,20 @@
       <div class="controls"><button class="control" value="cancel" autofocus>Keep recording</button><button class="control primary" value="finish">Finish task</button></div>
     </form>
   </dialog>
+  <dialog id="cut-direction-confirm">
+    <form method="dialog">
+      <h2>Which direction was the cut?</h2>
+      <p class="muted">Choose L or R before the app stops capture and saves this attempt in Nexus. Nexus fixes the filename when the capture starts, so this choice will be recorded with the app result; Nexus Data Management is needed to change the saved trial name.</p>
+      <div class="controls"><button class="control" value="cancel" autofocus>Keep recording</button><button class="control" value="L">Left (L)</button><button class="control primary" value="R">Right (R)</button></div>
+    </form>
+  </dialog>
   <!-- LIVE SETUP START -->
   <dialog id="settings-dialog">
     <form method="dialog" id="settings-form">
       <h2>Nexus setup</h2>
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
-      <p class="muted"><strong>Force plates:</strong> Forward-hop takeoff uses physical Nexus FP1 and landing uses FP3. Other task feedback uses FP3.</p>
+      <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks compare FP3 and FP4.</p>
       <p class="muted"><strong>Nexus plate mapping:</strong> DataStream plate order 1, 2, 3, 4 maps to Nexus FP4, FP3, FP1, FP2. The app displays and analyzes the Nexus plate labels. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
         <div class="full folder-setting">
@@ -343,7 +350,8 @@
   }
   function unanticipatedCapturedCount() {
     return Object.keys(state.results).filter(id => /^unanticipatedCODR_\d+$/.test(id)
-      && usableResult("unanticipatedCODR", state.results[id])).length;
+      && usableResult("unanticipatedCODR", state.results[id])
+      && state.results[id].cutDirection === "R").length;
   }
   function firstOpen(task) {
     if (task === "unanticipatedCODR") {
@@ -514,7 +522,7 @@
     $("tasks").innerHTML = state.order.map((id, index) => {
       const count = reps.filter(n => usableResult(id, state.results[trialId(id, n)])).length;
       const detail = id === "unanticipatedCODR"
-        ? state.unanticipatedFinished ? "4 / 4 right cuts · finished" : unanticipatedAttemptCount() + " attempts · finish after 4 right cuts"
+        ? state.unanticipatedFinished ? "4 right cuts · finished" : unanticipatedAttemptCount() + " attempts · " + unanticipatedCapturedCount() + " / 4 right cuts"
         : count + " / 4 recorded";
       return '<li><button class="task" data-task="' + id + '" aria-current="' + (!staticView && id === key) + '"' +
         (locked ? ' disabled' : '') + '><span class="order">' + pad(index + 1) +
@@ -524,7 +532,9 @@
     $("reps").hidden = staticView;
     $("reps").innerHTML = attemptNumbers(key).map(n => {
       const result = state.results[trialId(key, n)];
-      const label = usableResult(key, result) ? "Recorded" : result ? "Retry available" : "";
+      const label = usableResult(key, result)
+        ? "Recorded" + (key === "unanticipatedCODR" && result.cutDirection ? " · " + result.cutDirection : "")
+        : result ? "Retry available" : "";
       const status = [n === 1 ? "Calibration" : "", label].filter(Boolean).join(" · ");
       const repButton = '<button class="rep" data-rep="' + n + '" aria-pressed="' + (n === rep) + '"' +
         (locked ? ' disabled' : '') + '><strong>' + pad(n) + '</strong><small>' + status + '</small></button>';
@@ -537,7 +547,7 @@
         pad(n) + ' cut direction">' + choices + '</div></div>';
     }).join("");
     $("progress-text").textContent = key === "unanticipatedCODR" && !state.unanticipatedFinished
-      ? unanticipatedAttemptCount() + " attempts · continue until four right cuts, then finish"
+      ? unanticipatedAttemptCount() + " attempts · " + unanticipatedCapturedCount() + " / 4 right cuts"
       : done + " of 20 reps recorded";
     $("progress-bar").value = done;
     $("static-requirement").hidden = staticView || (!live ? Boolean(staticId) : hasVerifiedStaticMass());
@@ -628,10 +638,16 @@
         + config.codHeading + "° from global +X, from contact to toe-off."
         : "Comparing FP3 and FP4 contact activity; the stronger plate supplies the 45° cut impulse.")
       : task.note);
+    const dynamicPlateNote = key === "fwdhop" && Number.isInteger(result?.values?.takeoffPlate)
+      ? "Quiet-standing start FP" + result.values.takeoffPlate + "; landing FP" + result.values.landingPlate +
+        " selected by the largest positive vertical impulse after flight. Heading follows the Nexus plate positions."
+      : key === "jumpcut90" && Number.isInteger(result?.values?.plate)
+        ? "Quiet-standing start detected on FP" + result.values.plate + "; jump-cut impulse and GCT use that plate."
+        : "";
     const unanticipatedNote = key === "unanticipatedCODR"
-      ? "Attempts continue as 01, 02, 03 … until you finish after four correct right cuts."
+      ? "Attempts continue as 01, 02, 03 … until four right cuts have complete force feedback. Choose L or R before Stop."
       : "";
-    $("feedback-note").textContent = [feedbackNote, unanticipatedNote].filter(Boolean).join(" ") + (hasPrevious
+    $("feedback-note").textContent = [feedbackNote, dynamicPlateNote, unanticipatedNote].filter(Boolean).join(" ") + (hasPrevious
       ? " Arrows compare with the previous valid rep; green indicates improvement. Lower GCT is better."
       : "");
   }
@@ -761,7 +777,7 @@
       render();
     }
   }
-  async function stop() {
+  async function stop(cutDirection = null) {
     if (busy || !active) return;
     const isStatic = isStaticTrialName(active);
     actionVersion++;
@@ -770,10 +786,11 @@
     message(live ? "Sending Stop and checking the Nexus session folder…" : "Ending the simulation…");
     const [task, rep] = [state.task, state.rep];
     try {
-      const result = live ? await api("stop", {}) : {
+      const result = live ? await api("stop", cutDirection ? {cutDirection} : {}) : {
         trial: active, id: String(Date.now()), saved: true, warning: "",
         staticId: isStatic ? "simulation" : null,
-        values: isStatic ? {mass: 70.4, massWindowSeconds: 1.0} : demoSamples[task]?.[rep - 1] || {}
+        values: isStatic ? {mass: 70.4, massWindowSeconds: 1.0} : demoSamples[task]?.[rep - 1] || {},
+        cutDirection
       };
       active = null;
       if (isStatic) {
@@ -795,7 +812,13 @@
       const detail = result?.saved ? (live ? "Capture file found in Nexus" : "Simulated rep recorded")
         : "Stop sent; capture file not found in the selected Nexus session folder";
       const route = live && result?.triggerAddress ? " · " + result.triggerAddress : "";
-      message(detail + route + " · " + (result?.trial || trialId(task, rep)), !result?.saved);
+      const renamedTrial = task === "unanticipatedCODR" && cutDirection && result?.trial
+        ? result.trial.replace(/^unanticipatedCOD/, "unanticipatedCOD" + cutDirection) : "";
+      const sideNote = task === "unanticipatedCODR" && cutDirection
+        ? " · " + cutDirection + " recorded in app; Nexus name is " + result.trial +
+          (renamedTrial ? "; rename to " + renamedTrial + " in Nexus Data Management if needed" : "")
+        : "";
+      message(detail + route + " · " + (result?.trial || trialId(task, rep)) + sideNote, !result?.saved);
     } catch (error) {
       await sync();
       message(error.message, true);
@@ -906,7 +929,19 @@
   });
   $("start").addEventListener("click", () => start());
   $("retry").addEventListener("click", () => start(showingStatic, true));
-  $("stop").addEventListener("click", stop);
+  $("stop").addEventListener("click", () => {
+    if (!active || busy) return;
+    if (state.task === "unanticipatedCODR" && !isStaticTrialName(active)) {
+      $("cut-direction-confirm").returnValue = "cancel";
+      $("cut-direction-confirm").showModal();
+      return;
+    }
+    stop();
+  });
+  $("cut-direction-confirm").addEventListener("close", () => {
+    const direction = $("cut-direction-confirm").returnValue;
+    if (direction === "L" || direction === "R") stop(direction);
+  });
   $("finish-unanticipated").addEventListener("click", () => {
     if (unanticipatedCapturedCount() < 4) {
       message("Capture at least four unanticipated cut trials with complete feedback before finishing.", true);

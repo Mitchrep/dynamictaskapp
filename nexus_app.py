@@ -928,8 +928,13 @@ def force_options(task, config):
     if task in COD_TASKS:
         options["candidatePlates"] = [3, 4]
     if task == "fwdhop":
-        options["plate"] = 1
+        # Takeoff and landing plates are detected from the synchronized traces.
+        options["plate"] = None
+        options["landing"] = None
         options["uncertainty"] = hop_uncertainty_options(config)
+    elif task == "jumpcut90":
+        # Use the loaded quiet-standing plate as the jump-cut plate.
+        options["plate"] = None
     return options
 
 
@@ -972,8 +977,12 @@ class NexusSession:
             if not is_static and (task not in TASKS or not valid_rep):
                 raise ValueError("Choose a rep 01–04, or an unanticipated cut attempt 01–9999.")
             rep_trial = STATIC_TRIAL if is_static else f"{task}_{rep:02d}"
+            # The final left/right side is not known until the unanticipated
+            # movement is complete. Keep the Nexus capture name neutral instead
+            # of saving an unconfirmed R suffix.
+            nexus_base = (f"unanticipatedCOD_{rep:02d}" if task == "unanticipatedCODR" else rep_trial)
             retry = data.get("retry") is True
-            trial = rep_trial
+            trial = nexus_base
             retry_attempt = None
             if is_static:
                 rep = None
@@ -988,16 +997,16 @@ class NexusSession:
                 if is_static and not static["staticId"]:
                     raise ValueError("Save static01 in Nexus before repeating its body-mass measurement.")
                 retry_attempt = 1
-                trial = f"{rep_trial}_retry{retry_attempt:02d}"
+                trial = f"{nexus_base}_retry{retry_attempt:02d}"
                 while trial_files(folder, trial):
                     retry_attempt += 1
-                    trial = f"{rep_trial}_retry{retry_attempt:02d}"
+                    trial = f"{nexus_base}_retry{retry_attempt:02d}"
             elif trial_files(folder, trial):
                 if is_static:
                     raise ValueError("Incomplete static01 files already exist. Check that the trial has finished saving in Nexus. "
                                      "If the capture is incomplete, rename it in Nexus before retrying.")
                 raise ValueError(f"{trial} already exists in the Nexus session folder. Select an unused rep.")
-            device_to_plate, _ = nexus_force_plate_metadata(folder)
+            device_to_plate, positions = nexus_force_plate_metadata(folder)
             mapping_version = nexus_plate_mapping_version(device_to_plate)
             if not mapping_version:
                 raise FeedbackError(
@@ -1027,12 +1036,8 @@ class NexusSession:
                 f"Sending the Nexus trigger by UDP broadcast and directly to {', '.join(addresses)}."
             )
             options = force_options(task, config)
-            if task == "fwdhop":
-                # Use the saved Nexus geometry for this participant/session so
-                # projection follows the actual FP1-to-FP3 hop direction.
-                geometry_heading = nexus_plate_heading(folder, 1, 3)
-                if geometry_heading is not None:
-                    options["heading"] = geometry_heading
+            if task in {"fwdhop", "jumpcut90"}:
+                options["platePositions"] = positions
             hz = None
             force_warning = ""
             self.force_stream.configure(config.get("host") or DEFAULT_DATASTREAM_HOST, folder)
@@ -1040,8 +1045,9 @@ class NexusSession:
                 self.force_stream.wait_ready({3, 4})
                 hz = self.force_stream.begin_capture({3, 4})
             else:
-                plates = ({3, 4} if task in COD_TASKS
-                          else {options["plate"], options["landing"]})
+                plates = ({3, 4} if task in COD_TASKS else
+                          {1, 2, 3, 4} if task in {"fwdhop", "jumpcut90"} else
+                          {options["plate"], options["landing"]})
                 self.force_stream.wait_ready(plates)
                 hz = self.force_stream.begin_capture(plates)
             try:
@@ -1058,11 +1064,16 @@ class NexusSession:
             return {"trial": trial, "repTrial": rep_trial, "retryAttempt": retry_attempt,
                     "hz": hz, "triggerAddress": ", ".join(addresses), "routeNote": route_note}
 
-    def stop(self):
+    def stop(self, data=None):
         with self.lock:
             active = self.active
             if not active:
                 return self.last_result
+            cut_direction = (data or {}).get("cutDirection")
+            if active["task"] == "unanticipatedCODR" and cut_direction not in {"L", "R"}:
+                raise ValueError("Choose L or R for this unanticipated cut before stopping the Nexus capture.")
+            if active["task"] != "unanticipatedCODR" and cut_direction is not None:
+                raise ValueError("A cut direction can only be selected for an unanticipated cut.")
             trial, task = active["trial"], active["task"]
             send_trigger("Stop", trial, active["address"], active["port"], active["rep"])
             is_static = active["repTrial"] == STATIC_TRIAL
@@ -1104,7 +1115,8 @@ class NexusSession:
                                     retryAttempt=active["retryAttempt"],
                                     values=values, warning=warning, saved=saved,
                                     hz=hz, id=active["id"], mappingVersion=active["mappingVersion"],
-                                    triggerAddress=", ".join(active["address"]), **static)
+                                    triggerAddress=", ".join(active["address"]),
+                                    cutDirection=cut_direction, **static)
             self.active = None
             return self.last_result
 
@@ -1160,7 +1172,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/start":
                 result = self.server.session.start(data)
             elif path == "/api/stop":
-                result = self.server.session.stop()
+                result = self.server.session.stop(data)
             else:
                 return self.send_error(HTTPStatus.NOT_FOUND)
             self.write_json(HTTPStatus.OK, result)

@@ -39,7 +39,11 @@ DATASTREAM_NO_FRAME = 10
 DATASTREAM_CLIENT_PULL = 0
 DATASTREAM_FRAME_TIMEOUT = 2.0
 DATASTREAM_FORCE_PLATE_TYPE = 1
-PLATE_MAPPING_ALGORITHM = "nexus-device-id-v1"
+# The Nexus DataStream enumeration order was verified against live plate loads
+# in the MitchR_lab and Romano_Treadmill configurations. Device names and
+# System UserIDs do not follow this hardware order consistently.
+DATASTREAM_INDEX_TO_PHYSICAL_PLATE = (1, 4, 2, 3)
+PLATE_MAPPING_ALGORITHM = "lab-verified-datastream-order-v2"
 TRIGGER_BROADCAST_ADDRESS = "255.255.255.255"
 TRIGGER_SOURCE_PORT = 31
 
@@ -79,33 +83,25 @@ def nexus_force_plate_metadata(folder):
 def nexus_plate_mapping_version(device_to_plate):
     if len(device_to_plate) != 4 or set(device_to_plate.values()) != {1, 2, 3, 4}:
         return ""
-    encoded = json.dumps(sorted((int(device), int(plate)) for device, plate in device_to_plate.items()))
+    encoded = json.dumps({
+        "systemDevices": sorted((int(device), int(plate)) for device, plate in device_to_plate.items()),
+        "streamOrder": DATASTREAM_INDEX_TO_PHYSICAL_PLATE,
+    })
     digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()[:16]
     return f"{PLATE_MAPPING_ALGORITHM}:{digest}"
 
 
 def map_datastream_plate_names(device_names, device_to_plate):
-    """Match SDK force-plate enumeration to the Nexus plate numbers."""
-    plate_ids, used_device_ids, used_direct_labels = [], False, False
-    for name in device_names:
-        device = re.search(r"\bDevice\s+(\d+)\s*$", name, re.IGNORECASE)
-        if device:
-            plate_id = device_to_plate.get(int(device.group(1)))
-            used_device_ids = True
-        else:
-            direct = re.search(r"(?:#\s*|\bFP\s*#?\s*|\bForce\s*Plate\s*#?\s*)(\d+)\s*$",
-                               name, re.IGNORECASE)
-            plate_id = int(direct.group(1)) if direct else None
-            used_direct_labels = used_direct_labels or direct is not None
-        if plate_id not in {1, 2, 3, 4}:
-            return None, "", f"Nexus device '{name}' could not be matched to an FP label in the saved system metadata."
-        plate_ids.append(plate_id)
-    if len(plate_ids) != 4 or len(set(plate_ids)) != 4:
-        return None, "", "Nexus did not expose four unique force-plate labels to DataStream."
-    source = "Nexus DeviceID and UserID" if used_device_ids else "Nexus device names"
-    if used_direct_labels and used_device_ids:
-        source = "Nexus DeviceID, UserID and device names"
-    return tuple(plate_ids), source, ""
+    """Apply the live-verified local DataStream enumeration to physical Nexus labels.
+
+    Nexus names and saved System UserIDs vary across these two configurations,
+    while DataStream force plate indices stay in the verified hardware order.
+    """
+    if len(device_names) != len(DATASTREAM_INDEX_TO_PHYSICAL_PLATE):
+        return None, "", (
+            f"Nexus must expose four force-plate devices; DataStream listed {len(device_names)}."
+        )
+    return DATASTREAM_INDEX_TO_PHYSICAL_PLATE, "Lab-verified DataStream index order", ""
 
 
 def nexus_plate_heading(folder, start_plate, target_plate):

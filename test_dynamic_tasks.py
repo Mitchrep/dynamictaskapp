@@ -369,19 +369,22 @@ class CaptureTests(unittest.TestCase):
 
 
 class NexusMappingTests(unittest.TestCase):
-    def test_datastream_device_ids_map_to_current_nexus_physical_plate_labels(self):
+    def test_lab_verified_datastream_order_maps_to_physical_nexus_plate_labels(self):
         mapping = {29: 4, 26: 3, 28: 1, 27: 2}
         plates, source, error = map_datastream_plate_names(
             ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], mapping
         )
-        self.assertEqual(plates, (3, 2, 1, 4))
-        self.assertEqual(source, "Nexus DeviceID and UserID")
+        self.assertEqual(plates, (1, 4, 2, 3))
+        self.assertEqual(source, "Lab-verified DataStream index order")
         self.assertEqual(error, "")
 
-    def test_direct_nexus_force_plate_names_are_kept(self):
+    def test_verified_hardware_order_overrides_inconsistent_nexus_names(self):
         plates, _, error = map_datastream_plate_names(["FP3", "AMTI #2", "Force Plate 1", "FP4"], {})
-        self.assertEqual(plates, (3, 2, 1, 4))
+        self.assertEqual(plates, (1, 4, 2, 3))
         self.assertEqual(error, "")
+        plates, _, error = map_datastream_plate_names(["FP1", "FP2", "FP3"], {})
+        self.assertIsNone(plates)
+        self.assertIn("must expose four", error)
 
     def test_hop_heading_uses_nexus_fp1_to_fp3_positions(self):
         with tempfile.TemporaryDirectory() as folder:

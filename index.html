@@ -48,6 +48,12 @@
   .dta .rep[aria-pressed="true"] { border-color: #607c56; background: #e7efe2; box-shadow: inset 0 -2px #607c56; }
   .dta .rep strong { display: block; font-weight: 650; font-size: 15px; font-variant-numeric: tabular-nums; }
   .dta .rep small { display: block; color: var(--quiet); font-size: 11px; min-height: 16px; overflow-wrap: anywhere; }
+  .dta .rep-item { min-width: 0; display: grid; grid-template-columns: minmax(54px, 1fr) auto; gap: 4px; align-items: stretch; }
+  .dta .rep-item .rep { width: 100%; min-width: 0; }
+  .dta .direction-choices { display: flex; align-items: center; gap: 2px; }
+  .dta .direction-choice { min-width: 27px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); font-weight: 700; padding: 4px; }
+  .dta .direction-choice[aria-pressed="true"] { background: #325843; color: #fff; border-color: #325843; }
+  .dta .direction-choice:focus-visible { outline: 2px solid #769b68; outline-offset: 1px; }
   .dta .force-monitor { margin-top: 10px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; background: #fff; }
   .dta .force-monitor header { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; }
   .dta .force-monitor h2 { font-size: 12px; }
@@ -104,6 +110,7 @@
     .dta .layout { display: flex; flex-direction: column-reverse; }
     .dta aside { padding: 15px; border-right: 0; border-top: 1px solid var(--line); }
     .dta .tasks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .dta .reps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .dta .task { grid-template-columns: 20px 1fr; }
     .dta .next { margin-left: 0; }
   }
@@ -519,8 +526,15 @@
       const result = state.results[trialId(key, n)];
       const label = usableResult(key, result) ? "Recorded" : result ? "Retry available" : "";
       const status = [n === 1 ? "Calibration" : "", label].filter(Boolean).join(" · ");
-      return '<button class="rep" data-rep="' + n + '" aria-pressed="' + (n === rep) + '"' +
+      const repButton = '<button class="rep" data-rep="' + n + '" aria-pressed="' + (n === rep) + '"' +
         (locked ? ' disabled' : '') + '><strong>' + pad(n) + '</strong><small>' + status + '</small></button>';
+      if (key !== "unanticipatedCODR" || !usableResult(key, result)) return repButton;
+      const direction = result.cutDirection;
+      const choices = ["L", "R"].map(value => '<button type="button" class="direction-choice" data-direction-rep="' + n +
+        '" data-direction="' + value + '" aria-label="Mark attempt ' + pad(n) + ' as ' +
+        (value === "L" ? "left" : "right") + ' cut" aria-pressed="' + (direction === value) + '">' + value + '</button>').join("");
+      return '<div class="rep-item">' + repButton + '<div class="direction-choices" role="group" aria-label="Attempt ' +
+        pad(n) + ' cut direction">' + choices + '</div></div>';
     }).join("");
     $("progress-text").textContent = key === "unanticipatedCODR" && !state.unanticipatedFinished
       ? unanticipatedAttemptCount() + " attempts · continue until four right cuts, then finish"
@@ -864,6 +878,20 @@
     if (button && !active && !busy) selectTask(button.dataset.task);
   });
   $("reps").addEventListener("click", event => {
+    const directionButton = event.target.closest("[data-direction-rep]");
+    if (directionButton) {
+      const attempt = Number(directionButton.dataset.directionRep);
+      const id = trialId("unanticipatedCODR", attempt);
+      const result = state.results[id];
+      if (usableResult("unanticipatedCODR", result)) {
+        state.results[id] = {...result, cutDirection: directionButton.dataset.direction};
+        persist();
+        render();
+        message("Attempt " + pad(attempt) + " marked as a " +
+          (directionButton.dataset.direction === "L" ? "left" : "right") + " cut.");
+      }
+      return;
+    }
     const button = event.target.closest("[data-rep]");
     if (button && !active && !busy) {
       state.rep = Number(button.dataset.rep);

@@ -1,7 +1,7 @@
 """Feedback calculations for one force-plate trial. Times are in seconds."""
 
 from itertools import groupby
-from math import atan2, ceil, cos, degrees, isfinite, radians, sin
+from math import atan2, ceil, cos, degrees, isfinite, radians, sin, sqrt
 from statistics import mean, median
 from typing import NamedTuple
 
@@ -62,6 +62,17 @@ def integrate(values, hz, start, end):
         delta = values[i + 1] - values[i]
         total += (values[i] + delta * (left + right) / 2) * (right - left) / hz
     return total
+
+
+def impulse_vector(vectors, hz, start, end):
+    """Integrate the three global GRF axes over one shared contact window."""
+    return tuple(integrate([sample[axis] for sample in vectors], hz, start, end)
+                 for axis in range(3))
+
+
+def impulse_magnitude(components):
+    """Magnitude of the integrated impulse vector (not integrated force magnitude)."""
+    return sqrt(sum(component * component for component in components))
 
 
 def is_quiet_standing(vectors, baseline):
@@ -137,9 +148,9 @@ def feedback(task, samples, hz, settings):
         for plant, air in zip(contacts, contacts[1:]):
             if (plant.contact and plant.start > 0 and plant.end - plant.start >= MIN_CONTACT
                     and not air.contact):
-                shear = project(takeoff_vectors, settings["heading"])
-                impulse = integrate(shear, hz, plant.start, plant.end)
-                return {"impulse": impulse,
+                components = impulse_vector(takeoff_vectors, hz, plant.start, plant.end)
+                return {"impulse": impulse_magnitude(components),
+                        "impulseComponents": components, "impulseMethod": "global-3d-resultant-v1",
                         "gct": 1000 * (plant.end - plant.start), "plate": plate}
         raise FeedbackError("Need a complete plant and push-off on the cut plate.")
 
@@ -213,24 +224,28 @@ def cutting_feedback(samples, hz, settings):
     first, last = int(plant.start * hz), ceil(plant.end * hz) + 1
     start, end = plant.start - first / hz, plant.end - first / hz
     loads = {}
-    shear = [0.0] * (last - first)
+    combined = [[0.0, 0.0, 0.0] for _ in range(last - first)]
     for plate in (3, 4):
         trace = samples[plate][first:last]
         support = [max(0, v[2]) for v in trace]
         if max(support) <= 0:
             continue
         loads[plate] = integrate(support, hz, start, end)
-        for i, projected in enumerate(project(trace, settings["heading"])):
+        for i, vector in enumerate(trace):
             if support[i] > 0:
-                shear[i] += projected
-    # Sum the signed forces at the same Vicon subsample before taking magnitude.
-    impulse = integrate(shear, hz, start, end)
-    return {"impulse": abs(impulse), "gct": 1000 * (plant.end - plant.start),
+                combined[i][0] += vector[0]
+                combined[i][1] += vector[1]
+                combined[i][2] += support[i]
+    # Sum the same-time global components across FP3/FP4 before integrating.
+    components = impulse_vector(combined, hz, start, end)
+    impulse = impulse_magnitude(components)
+    return {"impulse": impulse, "impulseComponents": components,
+            "impulseMethod": "global-3d-resultant-v1", "gct": 1000 * (plant.end - plant.start),
             "plates": list(loads), "plate": max(loads, key=loads.get),
-            "horizontalImpulse": abs(impulse), "signedImpulse": impulse,
+            "horizontalImpulse": sqrt(components[0] ** 2 + components[1] ** 2),
             "contactStart": plant.start, "contactEnd": plant.end,
             "peakVertical": max(vertical[first:last]), "missingSamples": missing,
-            "heading": settings["heading"], "threshold": threshold}
+            "threshold": threshold}
 
 
 def forward_hop(takeoff_plate, samples, hz, settings):

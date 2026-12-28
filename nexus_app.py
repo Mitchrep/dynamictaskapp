@@ -1024,16 +1024,10 @@ def force_options(task, config):
     if task not in TASKS:
         return {}
     threshold = float(config.get("threshold", 20))
-    heading = 0.0
-    if task == "fwdhop":
-        heading = float(config.get("hopHeading", -90))
-    elif task in COD_TASKS:
-        heading = float(config.get("codHeading", 45))
-    elif task in CUT_TASKS:
-        heading = float(config.get("cutHeading", 90))
+    heading = float(config.get("hopHeading", -90)) if task == "fwdhop" else 0.0
     mass = float(config["mass"]) if task == "fwdhop" and config.get("mass") else None
     if not 5 <= threshold <= 100 or not math.isfinite(heading):
-        raise ValueError("Check the heading and 5–100 N contact threshold in Nexus setup.")
+        raise ValueError("Check the hop fallback heading and 5–100 N contact threshold in Nexus setup.")
     if mass is not None and not 15 <= mass <= 300:
         raise ValueError("Enter a body mass between 15 and 300 kg, or leave it blank.")
     options = dict(plate=TASK_PLATE, landing=TASK_PLATE, threshold=threshold, heading=heading, mass=mass)

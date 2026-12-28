@@ -196,7 +196,7 @@
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
       <p class="muted"><strong>Force plate mapping</strong> · In a new Nexus session, record static01 first. The app checks the live channels before capture and verifies plate serials and positions in the saved .system file before using body mass. DataStream channels 1–4 map to FP3, FP2, FP1 and FP4.</p>
-      <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks combine synchronized FP3 and FP4 forces for the final foot contact, including a contact across their junction.</p>
+      <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks combine synchronized FP3 and FP4 forces for the final foot contact, including a contact across their junction. Cutting tasks and the 90° jump cut report the magnitude of the integrated 3D GRF impulse.</p>
       <p class="muted"><strong>Live forces</strong> show ground reaction force on the athlete. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
         <div class="full folder-setting">
@@ -215,8 +215,6 @@
         <label>Hop takeoff force plate #<input name="hopPlate" type="number" min="1" required disabled></label>
         <label>Hop landing force plate #<input name="hopLanding" type="number" min="1" disabled></label>
         <label>Fallback hop heading (° from global +X)<input name="hopHeading" type="number" step="any" required readonly><small class="muted">The trial direction is calculated from the FP1 and FP3 positions saved by Nexus.</small></label>
-        <label>Jump-cut exit heading (° from global +X)<input name="cutHeading" type="number" step="any" required></label>
-        <label>Anticipated and unanticipated cut heading (° from global +X)<input name="codHeading" type="number" step="any" required></label>
         <label>Contact threshold (N)<input name="threshold" type="number" min="5" max="100" step="any" required></label>
         <label>Body mass (kg)<input name="mass" type="number" min="15" max="300" step="any" placeholder="Estimate from quiet standing"><small class="muted">Auto-filled from 1 second of quiet standing on FP3 and FP4 in static01.</small></label>
       </div>
@@ -253,7 +251,7 @@
   const $ = id => root.querySelector("#" + id);
   const staticTrial = "static01";
   const isStaticTrialName = trial => trial === staticTrial || trial?.startsWith(staticTrial + "_retry");
-  const cutImpulse = ["impulse", "Cutting impulse magnitude", "N·s", 1];
+  const cutImpulse = ["impulse", "3D GRF impulse magnitude", "N·s", 1];
   const cutMetrics = [cutImpulse, ["gct", "Ground contact time", "ms", 0]];
   const tasks = {
     sldj: { title: "Single-leg drop vertical jump", note: "Rebound and land on the selected plate.",
@@ -261,7 +259,7 @@
     fwdhop: { title: "Maximal forwards hop", note: "Hold still on the takeoff plate for at least 0.4 s, then hop and land on the selected plate.",
       metrics: [["distance", "Estimated hop distance", "cm", 1], ["flight", "Flight time", "ms", 0]] },
     jumpcut90: { title: "Jump to cut 90°", note: "Cue: fast and hard off the plate.",
-      metrics: [["impulse", "Lateral impulse", "N·s", 1], ["gct", "Ground contact time", "ms", 0]] },
+      metrics: [["impulse", "3D GRF impulse magnitude", "N·s", 1], ["gct", "Ground contact time", "ms", 0]] },
     anticipatedCODR: { title: "Anticipated right cut", metrics: cutMetrics },
     unanticipatedCODR: { title: "Unanticipated cut", metrics: cutMetrics }
   };
@@ -313,9 +311,11 @@
   }
   let state = read(mode, null) || newSession();
   let config = {folder: "", address: "127.0.0.1", port: 30, host: "localhost:801",
-    dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3, hopHeading: -90, cutHeading: 90, codHeading: 45, threshold: 20, mass: "",
+    dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3, hopHeading: -90, threshold: 20, mass: "",
     massMappingVersion: "", massStaticId: "",
     hopForceProfile: "unknown", hopSource: "unknown", hopNativeHz: "", ...read("config", {})};
+  delete config.cutHeading;
+  delete config.codHeading;
   Object.assign(config, {dropPlate: 3, hopPlate: 1, hopLanding: 3, cutPlate: 3});
   if (Number(config.hopHeading) === 0) config.hopHeading = -90;
   write("config", config);
@@ -640,7 +640,10 @@
       const rawPrior = previous?.values?.[metric];
       const value = isCOD && metric === "impulse" && Number.isFinite(rawValue) ? Math.abs(rawValue) : rawValue;
       const prior = isCOD && metric === "impulse" && Number.isFinite(rawPrior) ? Math.abs(rawPrior) : rawPrior;
-      const difference = Number.isFinite(prior) && Number.isFinite(value) ? value - prior : null;
+      const compatibleImpulse = metric !== "impulse" ||
+        result?.values?.impulseMethod === previous?.values?.impulseMethod;
+      const difference = compatibleImpulse && Number.isFinite(prior) && Number.isFinite(value)
+        ? value - prior : null;
       const lowerIsBetter = metric === "gct";
       const better = Number.isFinite(difference) && (lowerIsBetter ? difference < 0 : difference > 0);
       const same = Number.isFinite(difference) && difference === 0;
@@ -663,9 +666,9 @@
     const selectedCutPlate = result?.values?.plates;
     const feedbackNote = result?.warning || (isCOD
       ? (selectedCutPlate?.length ? "Final plant used FP" + selectedCutPlate.join(" + FP") +
-        ". GCT and impulse use simultaneous synchronized Nexus force on FP3 and FP4, from touchdown to toe-off. " +
-        result.values.gct.toFixed(0) + " ms at " + result.hz.toFixed(0) + " Hz, projected " +
-        result.values.heading + "° from global +X."
+        ". GCT and 3D impulse magnitude use simultaneous synchronized Nexus force on FP3 and FP4, " +
+        "from touchdown to toe-off; the impulse is the magnitude of the integrated Fx, Fy and Fz components. " +
+        result.values.gct.toFixed(0) + " ms at " + result.hz.toFixed(0) + " Hz."
         : result?.values?.gct ? "Final FP3 + FP4 plant, touchdown to toe-off." :
           "Cut feedback needs a complete last contact on FP3, FP4 or both.")
       : task.note);
@@ -673,7 +676,7 @@
       ? "Quiet-standing start FP" + result.values.takeoffPlate + "; landing FP" + result.values.landingPlate +
         " selected by the largest positive vertical impulse after flight. Heading follows the Nexus plate positions."
       : key === "jumpcut90" && Number.isInteger(result?.values?.plate)
-        ? "Quiet-standing start detected on FP" + result.values.plate + "; jump-cut impulse and GCT use that plate."
+        ? "Quiet-standing start detected on FP" + result.values.plate + "; 3D impulse magnitude and GCT use that plate."
         : "";
     const unanticipatedNote = key === "unanticipatedCODR"
       ? "Attempts continue as 01, 02, 03 … until four right cuts have complete force feedback. Choose L or R before Stop."

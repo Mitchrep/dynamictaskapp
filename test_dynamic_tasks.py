@@ -2,7 +2,7 @@ import socket
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
 from metrics import COD_TASKS, FeedbackError, G, feedback, static_body_mass
@@ -369,22 +369,53 @@ class CaptureTests(unittest.TestCase):
 
 
 class NexusMappingTests(unittest.TestCase):
-    def test_lab_verified_datastream_order_maps_to_physical_nexus_plate_labels(self):
+    def test_startup_sync_keeps_selected_folder_until_explicit_clear(self):
+        session = NexusSession()
+        session.force_stream = Mock()
+        session.force_stream.configure.return_value = {"state": "streaming"}
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("nexus_app.nexus_session_folder", side_effect=lambda value: Path(value)), \
+                    patch("nexus_app.static_file_status", return_value={}):
+                session.configure({"host": "localhost:801", "folder": folder})
+                session.configure({"host": "localhost:801", "folder": ""})
+                self.assertEqual(session.session_path, folder)
+                self.assertEqual(session.force_stream.configure.call_args.args[1], Path(folder))
+                session.configure({"host": "localhost:801", "folder": "", "clearFolder": True})
+                self.assertEqual(session.session_path, "")
+                self.assertIsNone(session.force_stream.configure.call_args.args[1])
+
+    def test_datastream_device_ids_map_to_saved_nexus_plate_labels(self):
         mapping = {29: 4, 26: 3, 28: 1, 27: 2}
         plates, source, error = map_datastream_plate_names(
             ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], mapping
         )
-        self.assertEqual(plates, (1, 4, 2, 3))
-        self.assertEqual(source, "Lab-verified DataStream index order")
+        self.assertEqual(plates, (3, 2, 1, 4))
+        self.assertEqual(source, "Nexus DeviceID and saved system labels")
         self.assertEqual(error, "")
 
-    def test_verified_hardware_order_overrides_inconsistent_nexus_names(self):
+    def test_one_changed_device_id_is_resolved_from_the_remaining_plate_label(self):
+        mapping = {25: 4, 26: 3, 27: 1, 28: 2}
+        plates, source, error = map_datastream_plate_names(
+            ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], mapping
+        )
+        self.assertEqual(plates, (3, 1, 2, 4))
+        self.assertIn("one changed DeviceID resolved", source)
+        self.assertEqual(error, "")
+
+    def test_explicit_nexus_names_map_without_system_metadata(self):
         plates, _, error = map_datastream_plate_names(["FP3", "AMTI #2", "Force Plate 1", "FP4"], {})
-        self.assertEqual(plates, (1, 4, 2, 3))
+        self.assertEqual(plates, (3, 2, 1, 4))
         self.assertEqual(error, "")
         plates, _, error = map_datastream_plate_names(["FP1", "FP2", "FP3"], {})
         self.assertIsNone(plates)
         self.assertIn("must expose four", error)
+
+    def test_unresolved_generic_device_names_require_saved_system_mapping(self):
+        plates, _, error = map_datastream_plate_names(
+            ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], {}
+        )
+        self.assertIsNone(plates)
+        self.assertIn("could not be matched", error)
 
     def test_hop_heading_uses_nexus_fp1_to_fp3_positions(self):
         with tempfile.TemporaryDirectory() as folder:

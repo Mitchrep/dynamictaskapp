@@ -192,9 +192,9 @@
       <h2>Nexus setup</h2>
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
-      <p class="muted"><strong>Verified physical plate map:</strong> DataStream force plate 1 → Nexus FP1, 2 → FP4, 3 → FP2, 4 → FP3. This lab-verified order is fixed for MitchR_lab and Romano_Treadmill; Nexus device names are not used to relabel the live channels. Re-record static01 after this mapping change so mass uses physical FP3 + FP4.</p>
+      <p class="muted"><strong>Physical plate map:</strong> The app matches each live DataStream channel to Nexus FP1–FP4 using device IDs and the selected session’s saved Nexus system file. Keep the correct participant or pilot folder selected in Nexus setup. If Nexus renumbers one device after reconnecting, the app resolves it only when the other three plate labels match. Re-record static01 after a mapping change so mass uses physical FP3 + FP4.</p>
       <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks compare FP3 and FP4.</p>
-      <p class="muted"><strong>Nexus plate mapping:</strong> DataStream plate order 1, 2, 3, 4 maps to Nexus FP4, FP3, FP1, FP2. The app displays and analyzes the Nexus plate labels. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
+      <p class="muted"><strong>Nexus plate mapping:</strong> Each DataStream channel is matched to Nexus FP labels from the saved system file and device IDs. Live force values are shown as ground reaction force on the athlete. If Nexus renumbers one device, the app maps it only when the other three labels establish the remaining plate. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
         <div class="full folder-setting">
           <label for="nexus-session-folder">Participant or pilot session folder open in Nexus</label>
@@ -488,7 +488,7 @@
         const title = document.createElement("strong");
         title.textContent = "FP" + plate.id;
         const values = document.createElement("span");
-        const formatForce = value => Number.isFinite(value) ? value.toFixed(0) : "—";
+        const formatForce = value => Number.isFinite(value) ? (-value).toFixed(0) : "—";
         values.textContent = "Fx " + formatForce(plate.fx) + " · Fy " + formatForce(plate.fy) +
           " · Fz " + formatForce(plate.fz) + " N";
         card.append(title, values);
@@ -705,9 +705,19 @@
     syncPending = true;
     const version = actionVersion;
     try {
-      if (configure) await api("configure", {host: config.host, folder: config.folder});
+      if (configure) {
+        const configured = await api("configure", {host: config.host, folder: config.folder});
+        if (!config.folder && configured.folder) {
+          config = {...config, folder: configured.folder};
+          write("config", config);
+        }
+      }
       const status = await api("status", {folder: config.folder});
       if (version !== actionVersion) return;
+      if (!config.folder && status.sessionFolder) {
+        config = {...config, folder: status.sessionFolder};
+        write("config", config);
+      }
       forceStream = status.stream || {state: "connecting", plates: []};
       connected = forceStream.state === "streaming" && forceStream.plates?.length > 0;
       staticId = status.staticId || null;
@@ -880,7 +890,9 @@
     busy = true;
     render();
     try {
-      const result = await api("configure", {host: nextConfig.host, folder: nextConfig.folder});
+      const result = await api("configure", {
+        host: nextConfig.host, folder: nextConfig.folder, clearFolder: !nextConfig.folder
+      });
       config = nextConfig;
       staticId = result.staticId || null;
       staticOptical = result.staticOptical;
@@ -995,6 +1007,7 @@
     if (live) {
       config = {...config, folder: "", mass: "", massMappingVersion: "", massStaticId: ""};
       write("config", config);
+      api("configure", {host: config.host, folder: "", clearFolder: true}).catch(() => {});
     }
     render();
   }

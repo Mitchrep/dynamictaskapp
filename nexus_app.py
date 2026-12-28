@@ -39,11 +39,10 @@ DATASTREAM_NO_FRAME = 10
 DATASTREAM_CLIENT_PULL = 0
 DATASTREAM_FRAME_TIMEOUT = 2.0
 DATASTREAM_FORCE_PLATE_TYPE = 1
-# The Nexus DataStream enumeration order was verified against live plate loads
-# in the MitchR_lab and Romano_Treadmill configurations. Device names and
-# System UserIDs do not follow this hardware order consistently.
-DATASTREAM_INDEX_TO_PHYSICAL_PLATE = (1, 4, 2, 3)
-PLATE_MAPPING_ALGORITHM = "lab-verified-datastream-order-v2"
+# Mapping is resolved from Nexus DataStream device names and the saved active
+# system's DeviceID/UserID pairs. Device enumeration order can change between
+# Nexus systems and must not be treated as the physical plate label.
+PLATE_MAPPING_ALGORITHM = "nexus-device-id-live-v3"
 TRIGGER_BROADCAST_ADDRESS = "255.255.255.255"
 TRIGGER_SOURCE_PORT = 31
 
@@ -83,25 +82,64 @@ def nexus_force_plate_metadata(folder):
 def nexus_plate_mapping_version(device_to_plate):
     if len(device_to_plate) != 4 or set(device_to_plate.values()) != {1, 2, 3, 4}:
         return ""
-    encoded = json.dumps({
-        "systemDevices": sorted((int(device), int(plate)) for device, plate in device_to_plate.items()),
-        "streamOrder": DATASTREAM_INDEX_TO_PHYSICAL_PLATE,
-    })
+    encoded = json.dumps(sorted((int(device), int(plate)) for device, plate in device_to_plate.items()))
     digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()[:16]
     return f"{PLATE_MAPPING_ALGORITHM}:{digest}"
 
 
 def map_datastream_plate_names(device_names, device_to_plate):
-    """Apply the live-verified local DataStream enumeration to physical Nexus labels.
-
-    Nexus names and saved System UserIDs vary across these two configurations,
-    while DataStream force plate indices stay in the verified hardware order.
-    """
-    if len(device_names) != len(DATASTREAM_INDEX_TO_PHYSICAL_PLATE):
+    """Resolve DataStream channels to Nexus FP labels using live device metadata."""
+    if len(device_names) != 4:
         return None, "", (
             f"Nexus must expose four force-plate devices; DataStream listed {len(device_names)}."
         )
-    return DATASTREAM_INDEX_TO_PHYSICAL_PLATE, "Lab-verified DataStream index order", ""
+    plate_ids = []
+    used_device_ids = False
+    used_direct_labels = False
+    unresolved = []
+    for name in device_names:
+        device = re.search(r"\bDevice\s+(\d+)\s*$", name, re.IGNORECASE)
+        if device:
+            used_device_ids = True
+            plate_id = device_to_plate.get(int(device.group(1)))
+        else:
+            direct = re.search(
+                r"(?:#\s*|\bFP\s*#?\s*|\bForce\s*Plate\s*#?\s*)(\d+)\s*$",
+                name,
+                re.IGNORECASE,
+            )
+            plate_id = int(direct.group(1)) if direct else None
+            used_direct_labels = used_direct_labels or direct is not None
+        if plate_id in {1, 2, 3, 4}:
+            plate_ids.append(plate_id)
+        else:
+            plate_ids.append(None)
+            unresolved.append(name)
+
+    missing_labels = {1, 2, 3, 4} - {plate for plate in plate_ids if plate is not None}
+    inferred = False
+    if len(unresolved) == 1 and len(missing_labels) == 1:
+        # Nexus can renumber one device after reconnecting. When the other three
+        # channels match the saved four-plate system, the remaining label is unique.
+        missing = next(iter(missing_labels))
+        plate_ids[plate_ids.index(None)] = missing
+        inferred = True
+    if any(plate is None for plate in plate_ids) or set(plate_ids) != {1, 2, 3, 4}:
+        device_text = ", ".join(unresolved) if unresolved else "duplicate or incomplete FP labels"
+        return None, "", (
+            f"Nexus DataStream channels could not be matched to unique FP1–FP4 labels ({device_text}). "
+            "Select the active Nexus session folder in Nexus setup and verify its saved system file."
+        )
+
+    source_parts = []
+    if used_device_ids:
+        source_parts.append("Nexus DeviceID and saved system labels")
+    if used_direct_labels:
+        source_parts.append("Nexus device names")
+    source = " + ".join(source_parts) or "Nexus device names"
+    if inferred:
+        source += " (one changed DeviceID resolved by the remaining FP label)"
+    return tuple(plate_ids), source, ""
 
 
 def nexus_plate_heading(folder, start_plate, target_plate):
@@ -940,11 +978,13 @@ class NexusSession:
         self.active = None
         self.last_result = None
         self.force_stream = ForceStream()
+        self.session_path = ""
 
     def status(self, session_path=""):
         with self.lock:
             active = self.active
             static = {"staticId": None, "staticOptical": False}
+            session_path = session_path or self.session_path
             if session_path and (not active or active["trial"] != STATIC_TRIAL):
                 try:
                     static = static_file_status(nexus_session_folder(session_path))
@@ -953,15 +993,26 @@ class NexusSession:
             return {"active": active["trial"] if active else None,
                     "activeRepTrial": active["repTrial"] if active else None,
                     "last": self.last_result,
-                    "stream": self.force_stream.status(), **static}
+                    "stream": self.force_stream.status(), "sessionFolder": self.session_path, **static}
 
     def configure(self, data):
         with self.lock:
             if self.active:
                 raise ValueError("Stop the current Nexus trial before changing the DataStream host.")
-            folder = nexus_session_folder(data["folder"]) if data.get("folder") else None
+            requested_folder = str(data.get("folder") or "").strip()
+            if data.get("clearFolder") is True:
+                folder = None
+            elif requested_folder:
+                folder = nexus_session_folder(requested_folder)
+            else:
+                # Initial page syncs can arrive before browser storage has loaded
+                # the selected folder. Keep the active mapping unless the operator
+                # explicitly clears it or starts a new participant session.
+                folder = nexus_session_folder(self.session_path) if self.session_path else None
             static = static_file_status(folder) if folder else {}
-            return {"stream": self.force_stream.configure(data.get("host"), folder), **static}
+            stream = self.force_stream.configure(data.get("host"), folder)
+            self.session_path = str(folder) if folder else ""
+            return {"stream": stream, "folder": self.session_path, **static}
 
     def start(self, data):
         with self.lock:

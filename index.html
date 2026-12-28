@@ -62,6 +62,8 @@
   .dta .force-plate { padding: 5px 7px; background: #edf2e9; border-radius: 5px; font-size: 11px; font-variant-numeric: tabular-nums; }
   .dta .force-plate strong { display: block; font-size: 11px; }
   .dta .force-waiting { color: var(--quiet); font-size: 11px; }
+  .dta .force-monitor.mapping-error { background: #fff3ee; border-color: #bd4629; }
+  .dta .mapping-error .force-waiting, .mapping-error #force-status { color: #9a2e16; font-weight: 600; }
   .dta .feedback { flex: 1; min-height: 0; padding: clamp(13px, 2vw, 20px); margin-top: 15px; background: var(--dark); color: #f3faf4; border-radius: 12px; display: flex; flex-direction: column; }
   .dta .feedback header { display: flex; align-items: start; justify-content: space-between; gap: 5px 12px; flex-wrap: wrap; }
   .dta .feedback h2 { font-size: 14px; font-weight: 650; }
@@ -192,9 +194,9 @@
       <h2>Nexus setup</h2>
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
-      <p class="muted"><strong>Physical plate map:</strong> The app matches each live DataStream channel to Nexus FP1–FP4 using device IDs and the selected session’s saved Nexus system file. Keep the correct participant or pilot folder selected in Nexus setup. If Nexus renumbers one device after reconnecting, the app resolves it only when the other three plate labels match. Re-record static01 after a mapping change so mass uses physical FP3 + FP4.</p>
+      <p class="muted"><strong>Locked plate mapping</strong> · DataStream channels 1–4 feed FP3, FP2, FP1 and FP4 respectively. The app checks the live device order and the latest .system file in the selected session. A mismatch blocks new trials. Restore the calibrated Nexus setup and verify each plate under load.</p>
       <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks compare FP3 and FP4.</p>
-      <p class="muted"><strong>Nexus plate mapping:</strong> Each DataStream channel is matched to Nexus FP labels from the saved system file and device IDs. Live force values are shown as ground reaction force on the athlete. If Nexus renumbers one device, the app maps it only when the other three labels establish the remaining plate. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
+      <p class="muted"><strong>Live forces</strong> show ground reaction force on the athlete. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
         <div class="full folder-setting">
           <label for="nexus-session-folder">Participant or pilot session folder open in Nexus</label>
@@ -463,16 +465,18 @@
     const done = Object.entries(state.results).filter(([id, result]) =>
       id.split("_")[0] !== "unanticipatedCODR" && usableResult(id.split("_")[0], result)).length +
       (state.unanticipatedFinished ? 4 : 0);
+    const mappingError = forceStream.state === "mapping-error";
     $("capture-status").textContent = live
-      ? (active ? "Start sent to Nexus" : connected ? "Live · " + forceStream.plates.length + " plates" :
+      ? (mappingError ? "Plate mapping error" : active ? "Start sent to Nexus" : connected ? "Live · " + forceStream.plates.length + " plates" :
         forceStream.state === "no-force-data" ? "Nexus live · no force samples" : "Waiting for Nexus force data")
       : (active ? "Simulating capture" : "Simulation");
     $("capture-status").dataset.running = String(Boolean(active));
     $("force-monitor").hidden = !live;
-    const streamError = forceStream.error || (forceStream.state === "mapping-error" ? forceStream.mappingError : "");
+    const streamError = mappingError ? forceStream.mappingError : forceStream.error;
+    $("force-monitor").classList.toggle("mapping-error", mappingError);
     $("force-status").textContent = !live ? "Simulation" : forceStream.state === "streaming"
-      ? "Streaming · " + (forceStream.forceRate ? Math.round(forceStream.forceRate).toLocaleString() + " Hz" : "live") + " · Nexus System active"
-      : forceStream.state === "mapping-error" ? "Force plates not mapped · " + streamError
+      ? "Streaming · " + (forceStream.forceRate ? Math.round(forceStream.forceRate).toLocaleString() + " Hz" : "live") + " · Plate map locked"
+      : forceStream.state === "mapping-error" ? "Plate mapping error · Trial starts blocked"
       : forceStream.state === "no-force-data"
         ? "Nexus frames " + (forceStream.frameRate ? Math.round(forceStream.frameRate) + " Hz" : "live") +
           " · " + forceStream.plateCount + " force plates listed · no force samples"
@@ -508,13 +512,15 @@
     } else {
       const waiting = document.createElement("p");
       waiting.className = "force-waiting";
+      if (mappingError) waiting.setAttribute("role", "alert");
       waiting.textContent = streamError || "Waiting for force plate data from the active Nexus System.";
       platePanel.append(waiting);
     }
     $("settings-button").hidden = !live;
     $("settings-button").disabled = locked;
     $("new-session").disabled = locked;
-    $("static-trial").disabled = busy || Boolean(active && !staticActive);
+    $("static-trial").disabled = busy || Boolean(active && !staticActive) ||
+      (live && !staticActive && !staticId && Boolean(config.folder) && mappingError);
     $("static-trial").textContent = staticActive ? "Stop static trial" : staticId
       ? hasVerifiedStaticMass() ? "Static trial · mass ready" : "Static trial · repeat needed" : "Static trial";
     $("task-position").textContent = staticView ? "Session setup" : "Task " + (state.order.indexOf(key) + 1) + " of " + state.order.length;
@@ -719,6 +725,10 @@
         write("config", config);
       }
       forceStream = status.stream || {state: "connecting", plates: []};
+      if (status.plateLock !== "lab-locked-v4") {
+        forceStream = {state: "mapping-error", mappingReady: false, plates: [],
+          mappingError: "This window uses an older server. Open Launch-Nexus for the locked plate mapping."};
+      }
       connected = forceStream.state === "streaming" && forceStream.plates?.length > 0;
       staticId = status.staticId || null;
       staticOptical = status.staticOptical;
@@ -750,6 +760,10 @@
   }
   async function start(isStatic = false, retry = false) {
     if (busy || active) return;
+    if (live && config.folder && forceStream.state === "mapping-error") {
+      message(forceStream.mappingError, true);
+      return;
+    }
     if (!isStatic && (!staticId || (live && !hasVerifiedStaticMass()))) return;
     if (live && !config.folder) {
       openSettings();

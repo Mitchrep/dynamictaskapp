@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import ipaddress
 import json
@@ -14,7 +15,9 @@ import struct
 import subprocess
 import sys
 import time
+from functools import lru_cache
 from http import HTTPStatus
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from stat import S_ISREG
@@ -39,107 +42,87 @@ DATASTREAM_NO_FRAME = 10
 DATASTREAM_CLIENT_PULL = 0
 DATASTREAM_FRAME_TIMEOUT = 2.0
 DATASTREAM_FORCE_PLATE_TYPE = 1
-# Mapping is resolved from Nexus DataStream device names and the saved active
-# system's DeviceID/UserID pairs. Device enumeration order can change between
-# Nexus systems and must not be treated as the physical plate label.
-PLATE_MAPPING_ALGORITHM = "nexus-device-id-live-v3"
+# Physical loads on all four plates established the ordered SDK channels.
+# The saved system IDs describe geometry and differ from the live SDK IDs.
+PLATE_MAPPING_ALGORITHM = "lab-locked-v4"
+LAB_SYSTEM_PLATES = {25: 4, 26: 3, 27: 1, 28: 2}
+LAB_POSITIONS = {1: (-0.3, 2.252), 2: (-0.3, 1.351), 3: (-0.3, 0.45), 4: (0.3, 0.45)}
+LAB_STREAM_NAMES = tuple(f"Unnamed Device {device}" for device in (26, 27, 28, 29))
+LAB_STREAM_ORDER = (3, 2, 1, 4)
 TRIGGER_BROADCAST_ADDRESS = "255.255.255.255"
 TRIGGER_SOURCE_PORT = 31
 
 
 def nexus_force_plate_metadata(folder):
     """Read current Nexus plate labels, DeviceIDs and global positions from saved system metadata."""
+    # Never fall back to older labels if the newest file is incomplete.
     try:
-        files = sorted(Path(folder).glob("*.system"), key=lambda path: path.stat().st_mtime_ns,
-                       reverse=True)
-    except OSError:
+        latest = max(Path(folder).glob("*.system"), key=lambda path: path.stat().st_mtime_ns)
+        info = latest.stat()
+        return _read_system_plates(latest, info.st_mtime_ns, info.st_size)
+    except (ValueError, OSError, ET.ParseError):
         return {}, {}
-    for system_file in files:
-        try:
-            root = ET.parse(system_file).getroot()
-        except (OSError, ET.ParseError):
+
+
+@lru_cache(maxsize=4)
+def _read_system_plates(path, modified_ns, size):
+    """Cache by file revision so live status checks avoid repeated XML parsing."""
+    root = ET.parse(path).getroot()
+    device_to_plate, positions = {}, {}
+    for item in root.iter("ParamList"):
+        params = {child.attrib.get("name"): child.attrib.get("value")
+                  for child in item if child.tag == "Param"}
+        if params.get("DeviceCategory") != "Force Plate":
             continue
-        device_to_plate, positions = {}, {}
-        for item in root.iter("ParamList"):
-            params = {child.attrib.get("name"): child.attrib.get("value")
-                      for child in item if child.tag == "Param"}
-            if params.get("DeviceCategory") != "Force Plate":
-                continue
-            try:
-                plate = int(params["UserID"]) + 1
-                device_id = int(params["DeviceID"])
-                position = (float(params["StandardPosition_X"]),
-                            float(params["StandardPosition_Y"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-            device_to_plate[device_id] = plate
-            positions[plate] = position
-        if set(positions) == {1, 2, 3, 4} and len(device_to_plate) == 4:
-            return device_to_plate, positions
-    return {}, {}
+        try:
+            plate = int(params["UserID"]) + 1
+            device_id = int(params["DeviceID"])
+            position = (float(params["StandardPosition_X"]),
+                        float(params["StandardPosition_Y"]))
+        except (KeyError, TypeError, ValueError):
+            return {}, {}
+        if plate in positions or device_id in device_to_plate:
+            return {}, {}
+        device_to_plate[device_id] = plate
+        positions[plate] = position
+    if set(positions) != {1, 2, 3, 4}:
+        return {}, {}
+    return device_to_plate, positions
+
+
+def lab_plate_metadata(folder):
+    devices, positions = nexus_force_plate_metadata(folder) if folder else ({}, {})
+    if devices != LAB_SYSTEM_PLATES or any(
+        not math.isclose(actual, expected, abs_tol=1e-6)
+        for plate, xy in LAB_POSITIONS.items()
+        for actual, expected in zip(positions[plate], xy)
+    ):
+        return {}, {}
+    return devices, positions
 
 
 def nexus_plate_mapping_version(device_to_plate):
-    if len(device_to_plate) != 4 or set(device_to_plate.values()) != {1, 2, 3, 4}:
+    if device_to_plate != LAB_SYSTEM_PLATES:
         return ""
-    encoded = json.dumps(sorted((int(device), int(plate)) for device, plate in device_to_plate.items()))
+    encoded = json.dumps([sorted(device_to_plate.items()), LAB_STREAM_NAMES, LAB_STREAM_ORDER])
     digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()[:16]
     return f"{PLATE_MAPPING_ALGORITHM}:{digest}"
 
 
 def map_datastream_plate_names(device_names, device_to_plate):
-    """Resolve DataStream channels to Nexus FP labels using live device metadata."""
-    if len(device_names) != 4:
+    """Accept only the exact ordered live channels verified by loading FP1–FP4."""
+    if tuple(device_names) != LAB_STREAM_NAMES:
+        observed = ", ".join(device_names) or "none"
         return None, "", (
-            f"Nexus must expose four force-plate devices; DataStream listed {len(device_names)}."
+            f"Expected {', '.join(LAB_STREAM_NAMES)} in that order. Received {observed}. "
+            "Restore the calibrated Nexus System and check the plates."
         )
-    plate_ids = []
-    used_device_ids = False
-    used_direct_labels = False
-    unresolved = []
-    for name in device_names:
-        device = re.search(r"\bDevice\s+(\d+)\s*$", name, re.IGNORECASE)
-        if device:
-            used_device_ids = True
-            plate_id = device_to_plate.get(int(device.group(1)))
-        else:
-            direct = re.search(
-                r"(?:#\s*|\bFP\s*#?\s*|\bForce\s*Plate\s*#?\s*)(\d+)\s*$",
-                name,
-                re.IGNORECASE,
-            )
-            plate_id = int(direct.group(1)) if direct else None
-            used_direct_labels = used_direct_labels or direct is not None
-        if plate_id in {1, 2, 3, 4}:
-            plate_ids.append(plate_id)
-        else:
-            plate_ids.append(None)
-            unresolved.append(name)
-
-    missing_labels = {1, 2, 3, 4} - {plate for plate in plate_ids if plate is not None}
-    inferred = False
-    if len(unresolved) == 1 and len(missing_labels) == 1:
-        # Nexus can renumber one device after reconnecting. When the other three
-        # channels match the saved four-plate system, the remaining label is unique.
-        missing = next(iter(missing_labels))
-        plate_ids[plate_ids.index(None)] = missing
-        inferred = True
-    if any(plate is None for plate in plate_ids) or set(plate_ids) != {1, 2, 3, 4}:
-        device_text = ", ".join(unresolved) if unresolved else "duplicate or incomplete FP labels"
+    if device_to_plate != LAB_SYSTEM_PLATES:
         return None, "", (
-            f"Nexus DataStream channels could not be matched to unique FP1–FP4 labels ({device_text}). "
-            "Select the active Nexus session folder in Nexus setup and verify its saved system file."
+            "Choose the active session in Nexus setup. Its latest .system file must match "
+            "the calibrated plate IDs and positions."
         )
-
-    source_parts = []
-    if used_device_ids:
-        source_parts.append("Nexus DeviceID and saved system labels")
-    if used_direct_labels:
-        source_parts.append("Nexus device names")
-    source = " + ".join(source_parts) or "Nexus device names"
-    if inferred:
-        source += " (one changed DeviceID resolved by the remaining FP label)"
-    return tuple(plate_ids), source, ""
+    return LAB_STREAM_ORDER, "Lab load calibration", ""
 
 
 def nexus_plate_heading(folder, start_plate, target_plate):
@@ -419,11 +402,14 @@ class ViconNativeClient:
             raise FeedbackError(f"{action} failed (Vicon DataStream result {result}).")
 
     def _discover_force_plate_ids(self, count):
+        # Clear the previous frame's labels before any SDK call can fail.
+        self.mapping_ready = False
+        self.mapping_source = ""
+        self.force_plate_ids = ()
         devices = _COutputCount()
         self.library.Client_GetDeviceCount(self.client, ctypes.byref(devices))
         if devices.result != DATASTREAM_SUCCESS:
             self.mapping_error = "Nexus DataStream did not provide its device list."
-            self.force_plate_ids = tuple(None for _ in range(count))
             return
         names = []
         for index in range(devices.count):
@@ -432,18 +418,19 @@ class ViconNativeClient:
             result = self.library.Client_GetDeviceName(
                 self.client, index, len(name), name, ctypes.byref(device_type)
             )
-            if result == DATASTREAM_SUCCESS and device_type.value == DATASTREAM_FORCE_PLATE_TYPE:
+            if result != DATASTREAM_SUCCESS:
+                self.mapping_error = f"Could not read Nexus device {index + 1}. Check the active System."
+                return
+            if device_type.value == DATASTREAM_FORCE_PLATE_TYPE:
                 names.append(name.value.decode("utf-8", "replace"))
         if len(names) != count:
             self.mapping_error = (
                 f"Nexus reports {count} force plates but listed {len(names)} force-plate devices."
             )
-            self.force_plate_ids = tuple(None for _ in range(count))
             return
         plate_ids, source, error = map_datastream_plate_names(names, self.device_to_plate)
         if plate_ids is None:
             self.mapping_error = error
-            self.force_plate_ids = tuple(None for _ in range(count))
             return
         self.force_plate_ids = plate_ids
         self.mapping_ready = True
@@ -487,18 +474,19 @@ class ViconNativeClient:
         self._check(plate_count.result, "Discover Nexus force plates")
         if not math.isfinite(rate.rate) or rate.rate <= 0:
             raise FeedbackError("Nexus returned an invalid camera frame rate.")
-        if (self.force_plate_ids is None or len(self.force_plate_ids) != plate_count.count
-                or not self.mapping_ready):
-            self._discover_force_plate_ids(plate_count.count)
+        # A system change can reorder four channels without changing the count.
+        self._discover_force_plate_ids(plate_count.count)
+        if not self.mapping_ready:
+            return frame.frame, rate.rate, {}
 
         vectors = {}
-        for index in range(plate_count.count):
+        for index, plate_id in enumerate(self.force_plate_ids):
             subsamples = _COutputCount()
             self.library.Client_GetForcePlateSubsamples(self.client, index, ctypes.byref(subsamples))
             if subsamples.result != DATASTREAM_SUCCESS:
                 # Nexus can publish a frame before device subsample metadata is ready.
                 # Keep the connection alive and let the next frame refresh this plate.
-                vectors[str(index + 1)] = []
+                vectors[str(plate_id)] = []
                 continue
             values = []
             for subsample in range(subsamples.count):
@@ -510,8 +498,6 @@ class ViconNativeClient:
                     values = []
                     break
                 values.append(list(force.vector))
-            # Label each SDK stream from Nexus's current device names and system metadata.
-            plate_id = self.force_plate_ids[index] if self.mapping_ready else index + 1
             vectors[str(plate_id)] = values
         return frame.frame, rate.rate, vectors
 
@@ -570,6 +556,7 @@ class ForceStream:
         self.vectors = {}
         self.plates = []
         self.plate_count = 0
+        self.folder = None
         self.device_to_plate = {}
         self.mapping_version = ""
         self.mapping_ready = False
@@ -583,11 +570,12 @@ class ForceStream:
         host = str(host or DEFAULT_DATASTREAM_HOST).strip()
         if not host or len(host) > 255 or any(char in host for char in "\r\n\0"):
             raise ValueError("Enter the Nexus DataStream host and port, for example localhost:801.")
-        device_to_plate, _ = nexus_force_plate_metadata(folder) if folder else ({}, {})
+        device_to_plate, _ = lab_plate_metadata(folder)
         mapping_version = nexus_plate_mapping_version(device_to_plate)
         with self.lock:
             if self.capture:
                 raise ValueError("Stop the current Nexus trial before changing the DataStream host.")
+            self.folder = folder
             if (self.host == host and self.device_to_plate == device_to_plate
                     and self.process and self.process.poll() is None):
                 return self._status_locked()
@@ -650,6 +638,11 @@ class ForceStream:
                             return
                         self.connected = bool(payload.get("connected"))
                         self.error = payload.get("error", "")
+                        if self.capture:
+                            self.capture["error"] = "Nexus reconnected during capture. Check the mapping and retry."
+                        self.last_received = None
+                        self.plates = []
+                        self.vectors = {}
                         self._set_mapping_locked(payload)
                         self.changed.notify_all()
                     continue
@@ -687,7 +680,7 @@ class ForceStream:
             if generation != self.generation:
                 return
             self._set_mapping_locked(payload)
-            if self.capture:
+            if self.capture and self.mapping_ready:
                 self._record_locked(frame, rate, vectors)
             self.connected = True
             self.error = ""
@@ -701,10 +694,15 @@ class ForceStream:
             self.changed.notify_all()
 
     def _set_mapping_locked(self, payload):
-        self.mapping_ready = bool(payload.get("mappingReady", False))
+        expected = {str(index): plate for index, plate in enumerate(LAB_STREAM_ORDER, 1)}
+        self.mapping_ready = bool(payload.get("mappingReady")) and payload.get("plateMapping") == expected
         self.mapping_source = str(payload.get("mappingSource") or "")
         self.mapping_error = str(payload.get("mappingError") or "")
-        self.plate_mapping = payload.get("plateMapping") or {}
+        self.plate_mapping = expected if self.mapping_ready else {}
+        if not self.mapping_ready and not self.mapping_error:
+            self.mapping_error = "The live channel labels differ from the locked FP3, FP2, FP1, FP4 order."
+        if self.capture and not self.mapping_ready:
+            self.capture["error"] = self.mapping_error
 
     def _record_locked(self, frame, rate, vectors):
         capture = self.capture
@@ -746,7 +744,7 @@ class ForceStream:
 
     def _status_locked(self):
         fresh = self.last_received is not None and time.monotonic() - self.last_received <= 2
-        state = "mapping-error" if self.connected and fresh and self.plate_count and not self.mapping_ready else (
+        state = "mapping-error" if self.connected and fresh and not self.mapping_ready else (
             "streaming" if self.connected and fresh and self.plates else
             "no-force-data" if self.connected and fresh and self.plate_count else
             "waiting" if self.connected else "error" if self.error else "connecting"
@@ -765,6 +763,23 @@ class ForceStream:
         }
 
     def status(self):
+        # Recheck the latest session file on browser polls, outside the frame lock.
+        with self.lock:
+            folder = self.folder
+            host = self.host
+            missing_system = not self.device_to_plate
+        saved = lab_plate_metadata(folder)[0] if folder else {}
+        if saved and missing_system:
+            # A new session may receive its first system file after startup.
+            return self.configure(host, folder)
+        if folder and not saved:
+            with self.lock:
+                if folder == self.folder:
+                    error = "Session system file missing or changed. Check the plate IDs and positions in Nexus setup."
+                    if self.capture:
+                        self.capture["error"] = error
+                    return dict(self._status_locked(), state="mapping-error", mappingReady=False,
+                                mappingError=error, mappingSource="", plateMapping={}, plates=[], plateIds=[])
         with self.lock:
             return self._status_locked()
 
@@ -990,7 +1005,7 @@ class NexusSession:
                     static = static_file_status(nexus_session_folder(session_path))
                 except (ValueError, OSError):
                     pass
-            return {"active": active["trial"] if active else None,
+            return {"plateLock": PLATE_MAPPING_ALGORITHM, "active": active["trial"] if active else None,
                     "activeRepTrial": active["repTrial"] if active else None,
                     "last": self.last_result,
                     "stream": self.force_stream.status(), "sessionFolder": self.session_path, **static}
@@ -1053,12 +1068,12 @@ class NexusSession:
                     raise ValueError("Incomplete static01 files already exist. Check that the trial has finished saving in Nexus. "
                                      "If the capture is incomplete, rename it in Nexus before retrying.")
                 raise ValueError(f"{trial} already exists in the Nexus session folder. Select an unused rep.")
-            device_to_plate, positions = nexus_force_plate_metadata(folder)
+            device_to_plate, positions = lab_plate_metadata(folder)
             mapping_version = nexus_plate_mapping_version(device_to_plate)
             if not mapping_version:
                 raise FeedbackError(
-                    "Nexus force-plate mapping is missing from this session folder. Select the active participant session "
-                    "in Nexus setup and confirm its saved .system file lists FP1–FP4."
+                    "Nexus force-plate mapping is missing or differs from the lab calibration. "
+                    "Check the selected session’s latest .system file, device IDs and plate positions."
                 )
             if not is_static:
                 if (config.get("massMappingVersion") != mapping_version
@@ -1097,6 +1112,9 @@ class NexusSession:
                           {options["plate"], options["landing"]})
                 self.force_stream.wait_ready(plates)
                 hz = self.force_stream.begin_capture(plates)
+            if not lab_plate_metadata(folder)[0]:
+                self.force_stream.end_capture()
+                raise FeedbackError("The session plate setup changed while connecting. Check Nexus setup.")
             try:
                 send_trigger("Start", trial, addresses, port, rep)
             except OSError:
@@ -1131,6 +1149,8 @@ class NexusSession:
                     samples, hz, capture_error = self.force_stream.end_capture()
                     if capture_error:
                         raise FeedbackError(capture_error)
+                    if not lab_plate_metadata(active["folder"])[0]:
+                        raise FeedbackError("The Nexus system file changed during capture. Verify the mapping and retry.")
                     if is_static:
                         values["mass"] = static_body_mass(samples[3], samples[4], hz)
                         values["massWindowSeconds"] = STATIC_MASS_WINDOW
@@ -1227,36 +1247,78 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.write_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
 
+def open_edge(url):
+    edge = shutil.which("msedge.exe") or shutil.which("msedge")
+    if edge is None:
+        roots = (
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("LOCALAPPDATA"),
+        )
+        edge = next(
+            (
+                str(Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+                for root in roots
+                if root
+                and (Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe").is_file()
+            ),
+            None,
+        )
+    if edge is None:
+        print("Microsoft Edge was not found. Open this address manually: " + url, flush=True)
+    else:
+        subprocess.Popen([edge, "--new-window", "--start-fullscreen", url], close_fds=True)
+
+
+class LocalAppServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Windows otherwise allows a second app to share an older server's port.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def launcher_server(port, no_browser):
+    """Reopen a compatible server or start a separate one for a legacy session."""
+    try:
+        return LocalAppServer(("127.0.0.1", port), RequestHandler)
+    except OSError as exc:
+        if no_browser or exc.errno not in {errno.EADDRINUSE, 10013, 10048}:
+            raise
+
+    connection = HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        connection.request("GET", "/api/status")
+        response = connection.getresponse()
+        if (response.status == 200
+                and json.loads(response.read(65536)).get("plateLock") == PLATE_MAPPING_ALGORITHM):
+            open_edge(f"http://127.0.0.1:{port}/")
+            return None
+    except (OSError, HTTPException, ValueError, AttributeError):
+        pass
+    finally:
+        connection.close()
+    if port == 8765:
+        print("Port 8765 is busy. Opening the calibrated app on 8767.", flush=True)
+        return launcher_server(8767, no_browser)
+    raise OSError(f"Port {port} is busy. Check the running app version before launching again.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765, help="Local browser port, independent of Nexus UDP.")
     parser.add_argument("--no-browser", action="store_true", help="Leave browser launch to the operator.")
     args = parser.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), RequestHandler) as server:
+    server = launcher_server(args.port, args.no_browser)
+    if server is None:
+        return
+    with server:
         server.session = NexusSession()
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"Dynamic Task App is running at {url}", flush=True)
         if not args.no_browser:
-            edge = shutil.which("msedge.exe") or shutil.which("msedge")
-            if edge is None:
-                roots = (
-                    os.environ.get("PROGRAMFILES(X86)"),
-                    os.environ.get("PROGRAMFILES"),
-                    os.environ.get("LOCALAPPDATA"),
-                )
-                edge = next(
-                    (
-                        str(Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
-                        for root in roots
-                        if root
-                        and (Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe").is_file()
-                    ),
-                    None,
-                )
-            if edge is None:
-                print("Microsoft Edge was not found. Open this address manually: " + url, flush=True)
-            else:
-                subprocess.Popen([edge, "--new-window", "--start-fullscreen", url], close_fds=True)
+            open_edge(url)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

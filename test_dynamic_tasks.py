@@ -8,6 +8,11 @@ from xml.etree import ElementTree as ET
 from metrics import COD_TASKS, FeedbackError, G, feedback, static_body_mass
 from nexus_app import (
     NexusSession,
+    ForceStream,
+    ViconNativeClient,
+    LAB_SYSTEM_PLATES,
+    lab_plate_metadata,
+    launcher_server,
     force_options,
     hop_uncertainty_options,
     map_datastream_plate_names,
@@ -208,7 +213,7 @@ class CaptureTests(unittest.TestCase):
         stream.end_capture.return_value = ({3: [(0, 0, 30 * G)] * hz, 4: [(0, 0, 40 * G)] * hz}, hz, "")
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
             root = ET.Element("System")
-            mapping = {29: 4, 26: 3, 28: 1, 27: 2}
+            mapping = LAB_SYSTEM_PLATES
             positions = {1: (-0.3, 2.252), 2: (-0.3, 1.351),
                          3: (-0.3, 0.45), 4: (0.3, 0.45)}
             for device_id, plate in mapping.items():
@@ -311,7 +316,7 @@ class CaptureTests(unittest.TestCase):
         stream.end_capture.return_value = ({}, 2000, "")
         with tempfile.TemporaryDirectory() as folder:
             root = ET.Element("System")
-            mapping = {29: 4, 26: 3, 28: 1, 27: 2}
+            mapping = LAB_SYSTEM_PLATES
             positions = {1: (-0.3, 2.252), 2: (-0.3, 1.351),
                          3: (-0.3, 0.45), 4: (0.3, 0.45)}
             for device_id, plate in mapping.items():
@@ -384,38 +389,100 @@ class NexusMappingTests(unittest.TestCase):
                 self.assertEqual(session.session_path, "")
                 self.assertIsNone(session.force_stream.configure.call_args.args[1])
 
-    def test_datastream_device_ids_map_to_saved_nexus_plate_labels(self):
-        mapping = {29: 4, 26: 3, 28: 1, 27: 2}
-        plates, source, error = map_datastream_plate_names(
-            ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], mapping
-        )
-        self.assertEqual(plates, (3, 2, 1, 4))
-        self.assertEqual(source, "Nexus DeviceID and saved system labels")
-        self.assertEqual(error, "")
-
-    def test_one_changed_device_id_is_resolved_from_the_remaining_plate_label(self):
+    def test_lab_loads_override_saved_fp1_fp2_labels(self):
         mapping = {25: 4, 26: 3, 27: 1, 28: 2}
         plates, source, error = map_datastream_plate_names(
             ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], mapping
         )
-        self.assertEqual(plates, (3, 1, 2, 4))
-        self.assertIn("one changed DeviceID resolved", source)
-        self.assertEqual(error, "")
-
-    def test_explicit_nexus_names_map_without_system_metadata(self):
-        plates, _, error = map_datastream_plate_names(["FP3", "AMTI #2", "Force Plate 1", "FP4"], {})
         self.assertEqual(plates, (3, 2, 1, 4))
+        self.assertIn("Lab load calibration", source)
         self.assertEqual(error, "")
-        plates, _, error = map_datastream_plate_names(["FP1", "FP2", "FP3"], {})
-        self.assertIsNone(plates)
-        self.assertIn("must expose four", error)
 
-    def test_unresolved_generic_device_names_require_saved_system_mapping(self):
-        plates, _, error = map_datastream_plate_names(
-            ["Unnamed Device 26", "Unnamed Device 27", "Unnamed Device 28", "Unnamed Device 29"], {}
-        )
-        self.assertIsNone(plates)
-        self.assertIn("could not be matched", error)
+    def test_changed_order_rename_duplicate_missing_or_extra_channel_blocks_mapping(self):
+        names = [f"Unnamed Device {n}" for n in range(26, 30)]
+        for observed in (names[::-1], names[:3], names + ["FP5"], names[:3] + [names[0]],
+                         names[:3] + ["Unnamed Device 30"], ["FP3", "FP2", "FP1", "FP4"]):
+            with self.subTest(observed=observed):
+                plates, source, error = map_datastream_plate_names(observed, LAB_SYSTEM_PLATES)
+                self.assertIsNone(plates)
+                self.assertFalse(source)
+                self.assertIn("Expected", error)
+
+    def test_saved_mapping_change_blocks_even_with_same_four_live_channels(self):
+        for mapping in ({}, {29: 4, 26: 3, 28: 1, 27: 2}, {25: 4, 26: 3, 27: 2, 28: 1}):
+            plates, _, error = map_datastream_plate_names(
+                [f"Unnamed Device {n}" for n in range(26, 30)], mapping
+            )
+            self.assertIsNone(plates)
+            self.assertIn(".system", error)
+            self.assertFalse(nexus_plate_mapping_version(mapping))
+
+    @patch("nexus_app.send_trigger")
+    @patch("nexus_app.ForceStream")
+    def test_mismatch_blocks_static_trigger(self, stream, trigger):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("nexus_app.nexus_force_plate_metadata", return_value=({25: 4, 26: 3, 27: 2, 28: 1}, {})):
+                with self.assertRaisesRegex(FeedbackError, "differs"):
+                    NexusSession().start({"task": "static01", "config": {"folder": folder}})
+            stream.return_value.begin_capture.assert_not_called()
+            trigger.assert_not_called()
+
+    def test_same_count_reorder_clears_live_labels_and_invalidates_rep(self):
+        client = object.__new__(ViconNativeClient)
+        client.client = None
+        client.device_to_plate = LAB_SYSTEM_PLATES
+        client.library = Mock()
+        names = [f"Unnamed Device {n}" for n in range(26, 30)]
+
+        def device_count(handle, count):
+            count._obj.result = 2
+            count._obj.count = len(names)
+
+        def device_name(handle, index, size, name, kind):
+            name.value = names[index].encode()
+            kind._obj.value = 1
+            return 2
+
+        client.library.Client_GetDeviceCount.side_effect = device_count
+        client.library.Client_GetDeviceName.side_effect = device_name
+        with patch.object(ForceStream, "configure"):
+            stream = ForceStream()
+
+        def frame(number):
+            client._discover_force_plate_ids(4)
+            vectors = {str(i): [[0, 0, -800]] for i in (1, 2, 3, 4)} if client.mapping_ready else {}
+            stream._accept_frame(dict(frame=number, rate=200, vectors=vectors,
+                                      **client.mapping_status()), stream.generation)
+
+        frame(1)
+        stream.begin_capture({3, 4})
+        names[0], names[1] = names[1], names[0]
+        frame(2)
+        status = stream.status()
+        self.assertEqual(status["state"], "mapping-error")
+        self.assertEqual(status["plates"], [])
+        self.assertEqual(status["plateMapping"], {})
+        with self.assertRaisesRegex(FeedbackError, "Expected"):
+            stream.wait_ready({1, 2, 3, 4})
+        self.assertIn("Expected", stream.end_capture()[2])
+        with self.assertRaisesRegex(FeedbackError, "Expected"):
+            stream.begin_capture({3, 4})
+        names[0], names[1] = names[1], names[0]
+        frame(3)
+        self.assertEqual(stream.status()["state"], "streaming")
+
+    @patch("nexus_app.open_edge")
+    @patch("nexus_app.HTTPConnection")
+    @patch("nexus_app.LocalAppServer")
+    def test_launcher_skips_legacy_server(self, server, connection, edge):
+        import errno
+        server.side_effect = [OSError(errno.EADDRINUSE, "busy"), "new server"]
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"active": null}'
+        self.assertEqual(launcher_server(8765, False), "new server")
+        self.assertEqual(server.call_args.args[0][1], 8767)
+        edge.assert_not_called()
 
     def test_hop_heading_uses_nexus_fp1_to_fp3_positions(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -430,6 +497,18 @@ class NexusMappingTests(unittest.TestCase):
             ET.ElementTree(root).write(Path(folder) / "static01.system")
             self.assertEqual(nexus_force_plate_metadata(folder)[0], {28: 1, 27: 2, 26: 3, 29: 4})
             self.assertAlmostEqual(nexus_plate_heading(folder, 1, 3), -90)
+            self.assertEqual(lab_plate_metadata(folder), ({}, {}))
+
+            for item in root:
+                params = {element.get("name"): element for element in item}
+                plate = int(params["UserID"].get("value")) + 1
+                device = next(key for key, value in LAB_SYSTEM_PLATES.items() if value == plate)
+                params["DeviceID"].set("value", str(device))
+            ET.ElementTree(root).write(Path(folder) / "static01.system")
+            self.assertEqual(lab_plate_metadata(folder)[0], LAB_SYSTEM_PLATES)
+            params["StandardPosition_X"].set("value", "1.1234")
+            ET.ElementTree(root).write(Path(folder) / "static01.system")
+            self.assertEqual(lab_plate_metadata(folder), ({}, {}))
 
     def test_loopback_routes_to_nexus_bound_local_interface(self):
         with patch("nexus_app.local_udp_listener_addresses", return_value=["192.168.10.1"]):

@@ -1126,6 +1126,38 @@ def recover_open_cut(folder, config, static):
         return None
 
 
+def recover_latest_saved_cut(folder):
+    """Offer the newest saved cut for direct Nexus Review recovery after a session restart."""
+    candidates = []
+    try:
+        for path in Path(folder).iterdir():
+            match = re.fullmatch(
+                r"(anticipatedCODR|unanticipatedCOD[LR]?)_([0-9]{2,4})(?:_retry[0-9]+)?\.x2d",
+                path.name, re.IGNORECASE,
+            )
+            if (not match or not path.is_file()
+                    or not capture_signature(folder, path.stem, (*DEVICE_CAPTURE, ".system"))
+                    or not lab_plate_metadata(folder, path.stem)[0]):
+                continue
+            candidates.append((path.stat().st_mtime_ns, path.stem, match))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    _, trial, match = max(candidates, key=lambda item: item[0])
+    task = "unanticipatedCODR" if match.group(1).lower().startswith("unanticipated") else "anticipatedCODR"
+    rep_trial = f"{task}_{match.group(2)}"
+    return dict(
+        trial=trial, repTrial=rep_trial, retryAttempt=None, values={},
+        warning=f"Saved Nexus data found for {trial}. Open it in Nexus Review and choose Read saved cut from Nexus.",
+        saved=True, hz=None, id=uuid4().hex,
+        mappingVersion=nexus_plate_mapping_version(LAB_SYSTEM_PLATES),
+        triggerAddress="", cutDirection=match.group(1)[-1].upper() if task == "unanticipatedCODR"
+        and match.group(1)[-1].upper() in {"L", "R"} else None,
+        recovered=True,
+    )
+
+
 class NexusSession:
     def __init__(self):
         self.lock = Lock()
@@ -1181,6 +1213,8 @@ class NexusSession:
                     self.last_result = None
             if folder and static.get("staticId") and not self.last_result:
                 self.last_result = recover_open_cut(folder, data, static)
+            if folder and static.get("staticId") and not self.last_result:
+                self.last_result = recover_latest_saved_cut(folder)
             return {"stream": stream, "folder": self.session_path, **static}
 
     def review_cut(self, data):

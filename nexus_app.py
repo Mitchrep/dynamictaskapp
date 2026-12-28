@@ -39,7 +39,7 @@ MAX_FORCE_SECONDS = 120
 DEFAULT_DATASTREAM_HOST = "localhost:801"
 DATASTREAM_SUCCESS = 2
 DATASTREAM_NO_FRAME = 10
-DATASTREAM_CLIENT_PULL = 0
+DATASTREAM_CLIENT_PULL = 1
 DATASTREAM_FRAME_TIMEOUT = 2.0
 DATASTREAM_FORCE_PLATE_TYPE = 1
 # Physical loads on all four plates established the ordered SDK channels.
@@ -392,7 +392,7 @@ class ViconNativeClient:
             self.close()
             raise FeedbackError(f"Could not connect to Vicon DataStream at {host}. Check Nexus is in Live mode.")
         self._check(self.library.Client_EnableDeviceData(self.client), "Enable Nexus device data")
-        # Pull one fresh frame at a time to avoid a ServerPush backlog while force samples are decoded.
+        # Pre-fetch prevents decoding both plates from holding up Nexus frame reception.
         self._check(self.library.Client_SetStreamMode(self.client, DATASTREAM_CLIENT_PULL),
                     "Set Vicon client-pull mode")
 
@@ -747,13 +747,16 @@ class ForceStream:
         capture = self.capture
         if capture["error"]:
             return
+        skipped = 0
         if capture["previous_frame"] is not None and frame != capture["previous_frame"] + 1:
             previous = capture["previous_frame"]
             if frame <= previous:
                 capture["error"] = f"DataStream returned out-of-order frame {frame} after {previous}."
-            else:
+                return
+            if not capture["cut"]:
                 capture["error"] = f"DataStream dropped {frame - previous - 1} frame(s) during the rep (frame gap {previous} to {frame})."
-            return
+                return
+            skipped = (frame - previous - 1) * capture["subsamples"]
         capture["previous_frame"] = frame
         selected = {str(plate) for plate in capture["plates"]}
         if not selected <= vectors.keys():
@@ -768,16 +771,19 @@ class ForceStream:
         if not math.isfinite(hz) or hz < 200:
             capture["error"] = f"Force feed is {hz:g} Hz. Check Nexus device streaming and subsamples."
             return
-        if not math.isclose(hz, capture["hz"]):
+        if next(iter(lengths)) != capture["subsamples"] or not math.isclose(hz, capture["hz"]):
             capture["error"] = "The force sampling rate changed during the rep."
             return
         if any(not math.isfinite(float(number)) for plate in selected for sample in vectors[plate] for number in sample):
             capture["error"] = "DataStream returned invalid force samples."
             return
-        if len(next(iter(capture["samples"].values()))) + next(iter(lengths)) > MAX_FORCE_SECONDS * hz:
+        if len(next(iter(capture["samples"].values()))) + skipped + capture["subsamples"] > MAX_FORCE_SECONDS * hz:
             capture["error"] = "Force feedback has a 120 s limit per rep."
             return
         for plate in capture["plates"]:
+            # Keep missing time explicit on both channels. Never splice a plant across a gap.
+            if skipped:
+                capture["samples"][plate].extend([None] * skipped)
             # Vicon reports force on the plate; feedback uses force on the athlete.
             capture["samples"][plate].extend(tuple(-float(value) for value in sample) for sample in vectors[str(plate)])
 
@@ -862,7 +868,7 @@ class ForceStream:
                     raise FeedbackError(detail)
                 self.changed.wait(min(remaining, 0.5))
 
-    def begin_capture(self, plates):
+    def begin_capture(self, plates, *, cut=False):
         with self.changed:
             status = self._status_locked()
             if not self.mapping_ready:
@@ -884,7 +890,7 @@ class ForceStream:
                 raise FeedbackError(f"Force feed is {hz:g} Hz. Check Nexus device streaming and subsamples.")
             self.capture = {
                 "plates": required, "samples": {plate: [] for plate in required}, "hz": hz,
-                "previous_frame": None, "error": "",
+                "previous_frame": None, "error": "", "subsamples": next(iter(counts)), "cut": cut,
             }
             return hz
 
@@ -1038,29 +1044,46 @@ def force_options(task, config):
     return options
 
 
-def recover_open_static(folder, static):
-    """Recover an existing static only from the matching trial open in Nexus."""
-    trial = static.get("staticTrialName")
+def read_open_trial(folder, trial, cut_settings=None):
+    """The SDK reads the operator's current trial without switching Nexus modes."""
     if not trial or not lab_plate_metadata(folder, trial)[0] or not lab_plate_metadata(folder)[0]:
+        return None
+    files = (*DEVICE_CAPTURE, ".system")
+    signature = capture_signature(folder, trial, files)
+    if not signature:
         return None
     root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Vicon"
     python = root / "Nexus2.20" / "Python" / "python.exe"
     if not python.is_file():
         return None
     try:
+        args = [str(python), "-B", str(ROOT / "read_nexus_static.py"), str(folder), trial,
+                json.dumps(LAB_POSITIONS)]
+        if cut_settings:
+            args.append(json.dumps(cut_settings))
         result = subprocess.run(
-            [str(python), "-B", str(ROOT / "read_nexus_static.py"), str(folder), trial,
-             json.dumps(LAB_POSITIONS)],
-            capture_output=True, text=True, timeout=8, check=True,
+            args, capture_output=True, text=True, timeout=8, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         measurement = json.loads(result.stdout.strip().splitlines()[-1])
-        if (not measurement or not 15 <= measurement["mass"] <= 300
-                or not 200 <= measurement["hz"] <= 10000 or not 0 <= measurement["massWindowStart"] <= 120
-                or static_file_status(folder) != static or not lab_plate_metadata(folder, trial)[0]
+        if (not measurement or not 200 <= measurement["hz"] <= 10000
+                or capture_signature(folder, trial, files) != signature or not lab_plate_metadata(folder, trial)[0]
                 or not lab_plate_metadata(folder)[0]):
             return None
+        if cut_settings:
+            return measurement
+        if not 15 <= measurement["mass"] <= 300 or not 0 <= measurement["massWindowStart"] <= 120:
+            return None
+        return measurement
     except (OSError, subprocess.SubprocessError, TypeError, KeyError, ValueError, IndexError):
+        return None
+
+
+def recover_open_static(folder, static):
+    """Recover an existing static only from the matching trial open in Nexus."""
+    trial = static.get("staticTrialName")
+    measurement = read_open_trial(folder, trial)
+    if not measurement or static_file_status(folder) != static:
         return None
     return dict(trial=trial, repTrial=STATIC_TRIAL, saved=True, id=uuid4().hex,
                 mappingVersion=nexus_plate_mapping_version(LAB_SYSTEM_PLATES),
@@ -1088,7 +1111,7 @@ class NexusSession:
                     static = static_file_status(nexus_session_folder(session_path))
                 except (ValueError, OSError):
                     pass
-            return {"firstStaticSupported": True, "plateLock": PLATE_MAPPING_ALGORITHM,
+            return {"firstStaticSupported": True, "finalCutContact": True, "plateLock": PLATE_MAPPING_ALGORITHM,
                     "active": active["trial"] if active else None,
                     "recoveredStatic": self.recovered_static if session_path == self.session_path else None,
                     "activeRepTrial": active["repTrial"] if active else None,
@@ -1123,6 +1146,26 @@ class NexusSession:
                 if self.recovered_static and prior.get("staticId") == static["staticId"]:
                     self.last_result = None
             return {"stream": stream, "folder": self.session_path, **static}
+
+    def review_cut(self, data):
+        with self.lock:
+            if self.active:
+                raise ValueError("Finish the active capture before reading a saved cut.")
+            config = data["config"]
+            folder = nexus_session_folder(config["folder"])
+            trial = data["trial"]
+            if (str(folder) != self.session_path or not data.get("staticId")
+                    or static_file_status(folder)["staticId"] != data["staticId"]):
+                raise ValueError("Select the original Nexus session for this rep.")
+            if not re.fullmatch(r"(?:anticipatedCODR|unanticipatedCOD[LR]?)_\d{2,4}(?:_retry\d+)?", trial):
+                raise ValueError("Select an anticipated or unanticipated cut.")
+            options = force_options("unanticipatedCODR" if trial.startswith("un") else "anticipatedCODR", config)
+            result = read_open_trial(folder, trial, options)
+            if not result or static_file_status(folder)["staticId"] != data["staticId"]:
+                raise ValueError(f"Open {trial} in Nexus Review for this session. Check the FP3 and FP4 force channels and plate mapping.")
+            if self.last_result and self.last_result["trial"] == trial:
+                self.last_result.update(**result, recovered=True, warning="")
+            return result
 
     def start(self, data):
         with self.lock:
@@ -1201,12 +1244,11 @@ class NexusSession:
             hz = None
             force_warning = ""
             self.force_stream.configure(config.get("host") or DEFAULT_DATASTREAM_HOST, folder)
-            if is_static:
+            if is_static or task in COD_TASKS:
                 self.force_stream.wait_ready({3, 4})
-                hz = self.force_stream.begin_capture({3, 4})
+                hz = self.force_stream.begin_capture({3, 4}, cut=task in COD_TASKS)
             else:
-                plates = ({3, 4} if task in COD_TASKS else
-                          {1, 2, 3, 4} if task in {"fwdhop", "jumpcut90"} else
+                plates = ({1, 2, 3, 4} if task in {"fwdhop", "jumpcut90"} else
                           {options["plate"], options["landing"]})
                 self.force_stream.wait_ready(plates)
                 hz = self.force_stream.begin_capture(plates)
@@ -1351,6 +1393,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 result = self.server.session.start(data)
             elif path == "/api/stop":
                 result = self.server.session.stop(data)
+            elif path == "/api/review-cut":
+                result = self.server.session.review_cut(data)
             else:
                 return self.send_error(HTTPStatus.NOT_FOUND)
             self.write_json(HTTPStatus.OK, result)
@@ -1403,14 +1447,15 @@ def launcher_server(port, no_browser):
         connection.request("GET", "/api/status")
         response = connection.getresponse()
         status = json.loads(response.read(65536)) if response.status == 200 else {}
-        if status.get("plateLock") == PLATE_MAPPING_ALGORITHM and status.get("firstStaticSupported"):
+        if (status.get("plateLock") == PLATE_MAPPING_ALGORITHM and status.get("firstStaticSupported")
+                and status.get("finalCutContact")):
             open_edge(f"http://127.0.0.1:{port}/")
             return None
     except (OSError, HTTPException, ValueError, AttributeError):
         pass
     finally:
         connection.close()
-    if port in (8765, 8767, 8768):
+    if port in (8765, 8767, 8768, 8769):
         next_port = 8767 if port == 8765 else port + 1
         print(f"Port {port} is busy. Checking the app on {next_port}.", flush=True)
         return launcher_server(next_port, no_browser)

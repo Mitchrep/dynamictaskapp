@@ -1,14 +1,14 @@
-"""Read the already open static trial through the Python bundled with Vicon Nexus."""
+"""Read the already open trial through the Python bundled with Vicon Nexus."""
 
 import json
 import math
 from pathlib import Path
 import sys
 
-from metrics import static_measurement
+from metrics import cutting_feedback, static_measurement
 
 
-def read_mass(nexus, folder, trial, positions):
+def read_forces(nexus, folder, trial, positions):
     def matches():
         current, name = nexus.GetTrialName()
         return bool(current and Path(current).resolve() == folder.resolve()
@@ -50,14 +50,32 @@ def read_mass(nexus, folder, trial, positions):
                 return None
             samples[label] = [(-x, -y, -z) for x, y, z in zip(*data)]
             break
-    if set(samples) != {1, 2, 3, 4} or not hz or not matches():
+    if (set(samples) != {1, 2, 3, 4} or not hz or not samples[3]
+            or len(samples[3]) != len(samples[4]) or not matches()):
         return None
+    return samples, hz
+
+
+def read_mass(nexus, folder, trial, positions):
+    recording = read_forces(nexus, folder, trial, positions)
+    if not recording:
+        return None
+    samples, hz = recording
     mass, start = static_measurement(samples[3], samples[4], hz)
     return dict(mass=mass, massWindowStart=start, hz=hz)
+
+
+def read_cut(nexus, folder, trial, positions, settings):
+    recording = read_forces(nexus, folder, trial, positions)
+    if not recording:
+        return None
+    samples, hz = recording
+    return dict(values=cutting_feedback(samples, hz, settings), hz=hz)
 
 
 if __name__ == "__main__":
     from viconnexusapi import ViconNexus
 
-    result = read_mass(ViconNexus.ViconNexus(), Path(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3]))
+    args = ViconNexus.ViconNexus(), Path(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
+    result = read_cut(*args, json.loads(sys.argv[4])) if len(sys.argv) == 5 else read_mass(*args)
     print(json.dumps(result, allow_nan=False))

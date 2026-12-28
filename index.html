@@ -158,6 +158,7 @@
       <div class="controls">
         <button class="control primary" id="start" aria-describedby="static-requirement" disabled>Start trial</button>
         <button class="control" id="retry" hidden disabled>Retry this rep</button>
+        <button class="control" id="review-cut" hidden disabled>Read saved cut from Nexus</button>
         <button class="control" id="stop" disabled>Stop trial</button>
         <button class="control" id="finish-unanticipated" hidden>Finish unanticipated task</button>
         <button class="control" id="continue-unanticipated" hidden>Continue attempts</button>
@@ -195,7 +196,7 @@
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
       <p class="muted"><strong>Force plate mapping</strong> · In a new Nexus session, record static01 first. The app checks the live channels before capture and verifies plate serials and positions in the saved .system file before using body mass. DataStream channels 1–4 map to FP3, FP2, FP1 and FP4.</p>
-      <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks compare FP3 and FP4.</p>
+      <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks combine synchronized FP3 and FP4 forces for the final foot contact, including a contact across their junction.</p>
       <p class="muted"><strong>Live forces</strong> show ground reaction force on the athlete. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
         <div class="full folder-setting">
@@ -577,6 +578,10 @@
     $("retry").hidden = !retryStaticAvailable && !retryRepAvailable;
     $("retry").textContent = staticView ? "Repeat static trial" : "Retry this rep";
     $("retry").disabled = locked || !staticId || (live && !connected);
+    const recoverableCut = !staticView && live && (key === "anticipatedCODR" || key === "unanticipatedCODR")
+      && Boolean(repResult?.saved) && !usableResult(key, repResult);
+    $("review-cut").hidden = !recoverableCut;
+    $("review-cut").disabled = locked || !staticId;
     const unanticipatedView = !staticView && key === "unanticipatedCODR";
     $("finish-unanticipated").hidden = !unanticipatedView || state.unanticipatedFinished;
     $("finish-unanticipated").disabled = locked || unanticipatedCapturedCount() < 4;
@@ -646,18 +651,22 @@
           (same ? "Same as" : better ? "Better than" : "Worse than") + ' previous rep">' + arrow + '</span>' : "";
       const delta = task === tasks.jumpcut90 && difference !== null
         ? (difference > 0 ? "+" : "") + difference.toFixed(digits) + " " + unit + " vs previous rep" : "";
-      const metricTitle = isCOD && metric === "impulse" && Number.isInteger(result?.values?.plate)
-        ? title + " · FP" + result.values.plate : title;
+      const usedPlates = result?.values?.plates;
+      const metricTitle = isCOD && metric === "impulse" && Array.isArray(usedPlates) && usedPlates.length
+        ? title + " · FP" + usedPlates.join(" + FP") : title;
       return '<article class="metric"><h3>' + metricTitle + '</h3><div class="measure"><b>' +
         (Number.isFinite(value) ? value.toFixed(digits) : "—") + '</b>' + trend + '<span>' + unit +
         '</span></div><p class="delta">' + delta + '</p></article>';
     }).join("");
     if (key === "fwdhop") renderHopFeedback(result);
-    const selectedCutPlate = Number.isInteger(result?.values?.plate) ? result.values.plate : null;
+    const selectedCutPlate = result?.values?.plates;
     const feedbackNote = result?.warning || (isCOD
-      ? (selectedCutPlate ? "FP" + selectedCutPlate + " had the larger horizontal cut impulse of FP3 and FP4. Magnitude of net horizontal impulse along "
-        + config.codHeading + "° from global +X, from contact to toe-off."
-        : "Comparing FP3 and FP4 contact activity; the stronger plate supplies the 45° cut impulse.")
+      ? (selectedCutPlate?.length ? "Final plant used FP" + selectedCutPlate.join(" + FP") +
+        ". GCT and impulse use simultaneous synchronized Nexus force on FP3 and FP4, from touchdown to toe-off. " +
+        result.values.gct.toFixed(0) + " ms at " + result.hz.toFixed(0) + " Hz, projected " +
+        result.values.heading + "° from global +X."
+        : result?.values?.gct ? "Final FP3 + FP4 plant, touchdown to toe-off." :
+          "Cut feedback needs a complete last contact on FP3, FP4 or both.")
       : task.note);
     const dynamicPlateNote = key === "fwdhop" && Number.isInteger(result?.values?.takeoffPlate)
       ? "Quiet-standing start FP" + result.values.takeoffPlate + "; landing FP" + result.values.landingPlate +
@@ -742,7 +751,7 @@
         write("config", config);
       }
       forceStream = status.stream || {state: "connecting", plates: []};
-      if (status.plateLock !== "lab-serial-v5" || !status.firstStaticSupported) {
+      if (status.plateLock !== "lab-serial-v5" || !status.firstStaticSupported || !status.finalCutContact) {
         forceStream = {state: "mapping-error", mappingReady: false, plates: [],
           mappingError: "This window uses an older server. Double-click Launch-Nexus and use the new Edge window."};
       }
@@ -978,6 +987,30 @@
   });
   $("start").addEventListener("click", () => start());
   $("retry").addEventListener("click", () => start(showingStatic, true));
+  $("review-cut").addEventListener("click", async () => {
+    const repTrial = trialId(state.task, state.rep);
+    const current = state.results[repTrial];
+    const capture = current?.captureTrial || repTrial;
+    if (busy || active || !current || !staticId) return;
+    busy = true;
+    render();
+    message("Reading FP3 and FP4 from the matching trial open in Nexus…");
+    try {
+      const result = await api("review-cut", {trial: capture, config, staticId});
+      current.values = result.values;
+      current.hz = result.hz;
+      current.warning = "";
+      current.recovered = true;
+      state.lastId = current.id;
+      persist();
+      message(capture + " recalculated from Nexus force data.");
+    } catch (error) {
+      message(error.message, true);
+    } finally {
+      busy = false;
+      render();
+    }
+  });
   $("stop").addEventListener("click", () => {
     if (!active || busy) return;
     if (state.task === "unanticipatedCODR" && !isStaticTrialName(active)) {

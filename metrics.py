@@ -1,7 +1,7 @@
 """Feedback calculations for one force-plate trial. Times are in seconds."""
 
 from itertools import groupby
-from math import atan2, ceil, cos, degrees, radians, sin
+from math import atan2, ceil, cos, degrees, isfinite, radians, sin
 from statistics import mean, median
 from typing import NamedTuple
 
@@ -113,7 +113,7 @@ def feedback(task, samples, hz, settings):
         raise FeedbackError("No force samples were recorded.")
     threshold = settings["threshold"]
     if task in COD_TASKS:
-        return cutting_feedback(samples, hz, settings, settings.get("candidatePlates", (3, 4)))
+        return cutting_feedback(samples, hz, settings)
 
     plate = settings["plate"]
     if task in {"fwdhop", "jumpcut90"}:
@@ -167,36 +167,70 @@ def quiet_standing_plate(samples, hz, threshold):
     return max(candidates)[1]
 
 
-def cutting_feedback(samples, hz, settings, candidate_plates):
-    """Use the more active FP3/FP4 contact for the cut impulse and its contact time."""
+def final_cut_contact(vertical, hz, threshold):
+    """Search backwards, keeping both threshold crossings in one continuous recording."""
+    end = len(vertical)
+    for missing, indices in groupby(reversed(range(end)), key=lambda i: vertical[i] is None):
+        start = end - sum(1 for _ in indices)
+        if missing:
+            # A short gap between two unloaded runs cannot hide a 50 ms plant.
+            if end - start >= ceil(0.020 * hz):
+                raise FeedbackError("DataStream gap could hide the final FP3/FP4 contact.")
+        else:
+            events = phases(vertical[start:end], hz, threshold)
+            if not events or events[-1].contact:
+                raise FeedbackError("Missing toe-off or incomplete data at the end of the FP3/FP4 cut.")
+            for event in reversed(events):
+                if not event.contact:
+                    continue
+                if event.start == 0:
+                    raise FeedbackError("Missing touchdown or a DataStream gap during the FP3/FP4 cut.")
+                if event.end - event.start >= MIN_CONTACT:
+                    return Phase(True, start / hz + event.start, start / hz + event.end)
+        end = start
+    raise FeedbackError("Need a complete final plant and push-off on FP3, FP4 or both.")
+
+
+def cutting_feedback(samples, hz, settings):
+    """Treat the two adjacent plates as one support surface for the final cut."""
+    fp3, fp4 = samples.get(3), samples.get(4)
+    if not fp3 or not fp4 or len(fp3) != len(fp4) or not isfinite(hz) or hz <= 0:
+        raise FeedbackError("Need synchronised FP3 and FP4 force samples.")
     threshold = settings["threshold"]
-    heading = settings["heading"]
-    candidates = []
-    for plate in candidate_plates:
-        vectors = samples.get(plate)
-        if not vectors:
+    vertical = []
+    missing = 0
+    for a, b in zip(fp3, fp4):
+        if a is None and b is None:
+            vertical.append(None)
+            missing += 1
             continue
-        vertical = [fz for _, _, fz in vectors]
-        contact_phases = phases(vertical, hz, threshold)
-        for plant, air in zip(contact_phases, contact_phases[1:]):
-            if not (plant.contact and plant.start > 0
-                    and plant.end - plant.start >= MIN_CONTACT and not air.contact):
-                continue
-            shear = project(vectors, heading)
-            impulse = integrate(shear, hz, plant.start, plant.end)
-            activity = abs(impulse)
-            first = max(0, min(len(vertical) - 1, int(plant.start * hz)))
-            last = max(first + 1, min(len(vertical), ceil(plant.end * hz)))
-            peak_vertical = max(vertical[first:last])
-            candidates.append((activity, peak_vertical, plate, impulse, plant))
-    if not candidates:
-        plates = ", ".join(f"FP{plate}" for plate in candidate_plates)
-        raise FeedbackError(f"Need a complete plant and push-off on {plates}.")
-    activity, _, plate, impulse, plant = max(candidates, key=lambda item: (item[0], item[1]))
-    if activity <= 0:
-        raise FeedbackError("Cutting shear was too small to identify an active force plate.")
-    return {"impulse": activity, "gct": 1000 * (plant.end - plant.start),
-            "plate": plate, "horizontalImpulse": activity}
+        if any(v is None or len(v) != 3 or not all(map(isfinite, v)) for v in (a, b)):
+            raise FeedbackError("Invalid or unsynchronised FP3/FP4 force sample.")
+        # An unloaded platform can read negative vertical force and nonzero shear.
+        vertical.append(max(0, a[2]) + max(0, b[2]))
+
+    plant = final_cut_contact(vertical, hz, threshold)
+    first, last = int(plant.start * hz), ceil(plant.end * hz) + 1
+    start, end = plant.start - first / hz, plant.end - first / hz
+    loads = {}
+    shear = [0.0] * (last - first)
+    for plate in (3, 4):
+        trace = samples[plate][first:last]
+        support = [max(0, v[2]) for v in trace]
+        if max(support) <= 0:
+            continue
+        loads[plate] = integrate(support, hz, start, end)
+        for i, projected in enumerate(project(trace, settings["heading"])):
+            if support[i] > 0:
+                shear[i] += projected
+    # Sum the signed forces at the same Vicon subsample before taking magnitude.
+    impulse = integrate(shear, hz, start, end)
+    return {"impulse": abs(impulse), "gct": 1000 * (plant.end - plant.start),
+            "plates": list(loads), "plate": max(loads, key=loads.get),
+            "horizontalImpulse": abs(impulse), "signedImpulse": impulse,
+            "contactStart": plant.start, "contactEnd": plant.end,
+            "peakVertical": max(vertical[first:last]), "missingSamples": missing,
+            "heading": settings["heading"], "threshold": threshold}
 
 
 def forward_hop(takeoff_plate, samples, hz, settings):

@@ -580,7 +580,7 @@
     $("retry").textContent = staticView ? "Repeat static trial" : "Retry this rep";
     $("retry").disabled = locked || !staticId || (live && !connected);
     const recoverableCut = !staticView && live && (key === "anticipatedCODR" || key === "unanticipatedCODR")
-      && Boolean(repResult?.saved) && !usableResult(key, repResult);
+      && !usableResult(key, repResult);
     $("review-cut").hidden = !recoverableCut;
     $("review-cut").disabled = locked || !staticId;
     const unanticipatedView = !staticView && key === "unanticipatedCODR";
@@ -1001,18 +1001,15 @@
   $("review-cut").addEventListener("click", async () => {
     const repTrial = trialId(state.task, state.rep);
     const current = state.results[repTrial];
-    const capture = current?.captureTrial || repTrial;
-    if (busy || active || !current || !staticId) return;
+    const capture = current?.captureTrial || (state.task === "unanticipatedCODR"
+      ? repTrial.replace(/^unanticipatedCODR_/, "unanticipatedCOD_") : repTrial);
+    if (busy || active || !staticId) return;
     busy = true;
     render();
     message("Reading FP3 and FP4 from the matching trial open in Nexus…");
     try {
       const result = await api("review-cut", {trial: capture, config, staticId});
-      current.values = result.values;
-      current.hz = result.hz;
-      current.warning = "";
-      current.recovered = true;
-      state.lastId = current.id;
+      record(result, false);
       persist();
       message(capture + " recalculated from Nexus force data.");
     } catch (error) {

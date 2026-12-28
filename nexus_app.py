@@ -1199,9 +1199,19 @@ class NexusSession:
             result = read_open_trial(folder, trial, options)
             if not result or static_file_status(folder)["staticId"] != data["staticId"]:
                 raise ValueError(f"Open {trial} in Nexus Review for this session. Check the FP3 and FP4 force channels and plate mapping.")
+            match = re.fullmatch(r"(anticipatedCODR|unanticipatedCOD)([LR]?)_(\d{2,4})(?:_retry\d+)?", trial)
+            task = "unanticipatedCODR" if match.group(1) == "unanticipatedCOD" else match.group(1)
+            recovered = dict(
+                trial=trial, repTrial=f"{task}_{match.group(3)}", saved=True,
+                values=result["values"], hz=result["hz"], id=uuid4().hex,
+                mappingVersion=nexus_plate_mapping_version(LAB_SYSTEM_PLATES),
+                recovered=True, warning="", cutDirection=match.group(2) or None,
+            )
             if self.last_result and self.last_result["trial"] == trial:
-                self.last_result.update(**result, recovered=True, warning="")
-            return result
+                self.last_result.update(recovered)
+            else:
+                self.last_result = recovered
+            return recovered
 
     def start(self, data):
         with self.lock:

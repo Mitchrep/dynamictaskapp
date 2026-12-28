@@ -6,9 +6,9 @@ This Windows app runs the five Strength × ACL dynamic tasks. Each session shuff
 | --- | --- | --- |
 | Single-leg drop vertical jump | `sldj_01`–`sldj_04` | Rebound jump height (cm) and flight time (ms) |
 | Maximal forwards hop | `fwdhop_01`–`fwdhop_04` | Estimated forward hop distance (cm) and flight time (ms) |
-| Jump to cut 90° | `jumpcut90_01`–`jumpcut90_04` | 3D GRF impulse magnitude (N·s), ground contact time (ms) and change from the previous rep when available |
-| Anticipated right cut | `anticipatedCODR_01`–`anticipatedCODR_04` | 3D GRF impulse magnitude from the final FP3/FP4 foot contact (N·s) and its ground contact time (ms) |
-| Unanticipated cut | `unanticipatedCOD_01` onward | 3D GRF impulse magnitude from the final FP3/FP4 foot contact (N·s) and its ground contact time (ms). Choose L/R before Stop; the app counts complete right cuts toward the four-cut finish target. |
+| Jump to cut 90° | `jumpcut90_01`–`jumpcut90_04` | 3D Impulse (N·s), ground contact time (ms) and change from the previous rep when available |
+| Anticipated right cut | `anticipatedCODR_01`–`anticipatedCODR_04` | 3D Impulse from the final FP3/FP4 foot contact (N·s) and its ground contact time (ms) |
+| Unanticipated cut | `unanticipatedCOD_01` onward | 3D Impulse from the final FP3/FP4 foot contact (N·s) and its ground contact time (ms). Choose L/R before Stop; the app counts complete right cuts toward the four-cut finish target. |
 
 ## Open the prototype
 

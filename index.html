@@ -251,7 +251,7 @@
   const $ = id => root.querySelector("#" + id);
   const staticTrial = "static01";
   const isStaticTrialName = trial => trial === staticTrial || trial?.startsWith(staticTrial + "_retry");
-  const cutImpulse = ["impulse", "3D GRF impulse magnitude", "N·s", 1];
+  const cutImpulse = ["impulse", "3D Impulse", "N·s", 1];
   const cutMetrics = [cutImpulse, ["gct", "Ground contact time", "ms", 0]];
   const tasks = {
     sldj: { title: "Single-leg drop vertical jump", note: "Rebound and land on the selected plate.",
@@ -259,7 +259,7 @@
     fwdhop: { title: "Maximal forwards hop", note: "Hold still on the takeoff plate for at least 0.4 s, then hop and land on the selected plate.",
       metrics: [["distance", "Estimated hop distance", "cm", 1], ["flight", "Flight time", "ms", 0]] },
     jumpcut90: { title: "Jump to cut 90°", note: "Cue: fast and hard off the plate.",
-      metrics: [["impulse", "3D GRF impulse magnitude", "N·s", 1], ["gct", "Ground contact time", "ms", 0]] },
+      metrics: [["impulse", "3D Impulse", "N·s", 1], ["gct", "Ground contact time", "ms", 0]] },
     anticipatedCODR: { title: "Anticipated right cut", metrics: cutMetrics },
     unanticipatedCODR: { title: "Unanticipated cut", metrics: cutMetrics }
   };

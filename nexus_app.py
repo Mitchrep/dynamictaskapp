@@ -101,6 +101,31 @@ def lab_plate_metadata(folder):
     return devices, positions
 
 
+def new_nexus_session(folder):
+    """Nexus creates a session marker before it writes the first trial's .system."""
+    if not folder:
+        return False
+    folder = Path(folder)
+    try:
+        marker = folder / f"{folder.name}.Session.enf"
+        with marker.open("rb") as session:
+            if b"TYPE=SESSION" not in session.read(1024).upper().replace(b" ", b""):
+                return False
+        return not any(path.name.casefold() != marker.name.casefold()
+                       and path.suffix.lower() in TRIAL_EXTENSIONS | {".system"}
+                       for path in folder.iterdir())
+    except OSError:
+        return False
+
+
+def capture_plate_metadata(folder, *, first_static=False):
+    """Only the initial static can start on the load-checked live order alone."""
+    devices, positions = lab_plate_metadata(folder)
+    if not devices and first_static and new_nexus_session(folder):
+        return LAB_SYSTEM_PLATES, {}
+    return devices, positions
+
+
 def nexus_plate_mapping_version(device_to_plate):
     if device_to_plate != LAB_SYSTEM_PLATES:
         return ""
@@ -557,6 +582,7 @@ class ForceStream:
         self.plates = []
         self.plate_count = 0
         self.folder = None
+        self.first_static = False
         self.device_to_plate = {}
         self.mapping_version = ""
         self.mapping_ready = False
@@ -570,12 +596,13 @@ class ForceStream:
         host = str(host or DEFAULT_DATASTREAM_HOST).strip()
         if not host or len(host) > 255 or any(char in host for char in "\r\n\0"):
             raise ValueError("Enter the Nexus DataStream host and port, for example localhost:801.")
-        device_to_plate, _ = lab_plate_metadata(folder)
+        device_to_plate, positions = capture_plate_metadata(folder, first_static=True)
         mapping_version = nexus_plate_mapping_version(device_to_plate)
         with self.lock:
             if self.capture:
                 raise ValueError("Stop the current Nexus trial before changing the DataStream host.")
             self.folder = folder
+            self.first_static = bool(device_to_plate and not positions)
             if (self.host == host and self.device_to_plate == device_to_plate
                     and self.process and self.process.poll() is None):
                 return self._status_locked()
@@ -768,7 +795,19 @@ class ForceStream:
             folder = self.folder
             host = self.host
             missing_system = not self.device_to_plate
+            collecting = self.capture is not None
+            collecting_first = collecting and self.first_static
+        # Nexus may write a partial file during a capture. Stop validates the final
+        # static file after the device data and system file have finished saving.
         saved = lab_plate_metadata(folder)[0] if folder else {}
+        if not saved and new_nexus_session(folder):
+            if missing_system and not collecting:
+                return self.configure(host, folder)
+            with self.lock:
+                return dict(self._status_locked(), firstStatic=True, mappingSource="Live channels · first static only")
+        if collecting_first and not saved:
+            with self.lock:
+                return dict(self._status_locked(), firstStatic=True, mappingSource="Live channels · first static only")
         if saved and missing_system:
             # A new session may receive its first system file after startup.
             return self.configure(host, folder)
@@ -1005,7 +1044,7 @@ class NexusSession:
                     static = static_file_status(nexus_session_folder(session_path))
                 except (ValueError, OSError):
                     pass
-            return {"plateLock": PLATE_MAPPING_ALGORITHM, "active": active["trial"] if active else None,
+            return {"firstStaticSupported": True, "plateLock": PLATE_MAPPING_ALGORITHM, "active": active["trial"] if active else None,
                     "activeRepTrial": active["repTrial"] if active else None,
                     "last": self.last_result,
                     "stream": self.force_stream.status(), "sessionFolder": self.session_path, **static}
@@ -1068,7 +1107,8 @@ class NexusSession:
                     raise ValueError("Incomplete static01 files already exist. Check that the trial has finished saving in Nexus. "
                                      "If the capture is incomplete, rename it in Nexus before retrying.")
                 raise ValueError(f"{trial} already exists in the Nexus session folder. Select an unused rep.")
-            device_to_plate, positions = lab_plate_metadata(folder)
+            device_to_plate, positions = capture_plate_metadata(folder, first_static=is_static and not retry)
+            first_static = bool(is_static and device_to_plate and not positions)
             mapping_version = nexus_plate_mapping_version(device_to_plate)
             if not mapping_version:
                 raise FeedbackError(
@@ -1112,7 +1152,7 @@ class NexusSession:
                           {options["plate"], options["landing"]})
                 self.force_stream.wait_ready(plates)
                 hz = self.force_stream.begin_capture(plates)
-            if not lab_plate_metadata(folder)[0]:
+            if not capture_plate_metadata(folder, first_static=first_static)[0]:
                 self.force_stream.end_capture()
                 raise FeedbackError("The session plate setup changed while connecting. Check Nexus setup.")
             try:
@@ -1124,7 +1164,7 @@ class NexusSession:
             self.active = dict(trial=trial, repTrial=rep_trial, retryAttempt=retry_attempt,
                                task=task, rep=rep, folder=folder,
                                options=options, force_capture=hz is not None, force_warning=force_warning,
-                               mappingVersion=mapping_version,
+                               firstStatic=first_static, mappingVersion=mapping_version,
                                address=addresses, port=port, id=uuid4().hex)
             return {"trial": trial, "repTrial": rep_trial, "retryAttempt": retry_attempt,
                     "hz": hz, "triggerAddress": ", ".join(addresses), "routeNote": route_note}
@@ -1149,7 +1189,7 @@ class NexusSession:
                     samples, hz, capture_error = self.force_stream.end_capture()
                     if capture_error:
                         raise FeedbackError(capture_error)
-                    if not lab_plate_metadata(active["folder"])[0]:
+                    if not active["firstStatic"] and not lab_plate_metadata(active["folder"])[0]:
                         raise FeedbackError("The Nexus system file changed during capture. Verify the mapping and retry.")
                     if is_static:
                         values["mass"] = static_body_mass(samples[3], samples[4], hz)
@@ -1161,14 +1201,24 @@ class NexusSession:
             static = {}
             try:
                 extensions = DEVICE_CAPTURE if is_static else OPTICAL_CAPTURE
+                if active["firstStatic"]:
+                    extensions = (*DEVICE_CAPTURE, ".system")
                 saved = find_capture(active["folder"], trial, extensions=extensions)
-                if is_static and saved:
+                if is_static:
                     static = static_file_status(active["folder"])
-                    saved = bool(static["staticId"])
+                    if active["firstStatic"] and (not saved or not lab_plate_metadata(active["folder"])[0]):
+                        values = {}
+                        warning = (
+                            "Body mass withheld. Check static01.system in the selected session against the "
+                            "calibrated device IDs and plate positions, then repeat the static trial."
+                        )
+                    saved = bool(static.get("staticId") and
+                                 static.get("staticTrialName", "").lower() == trial.lower())
             except OSError as exc:
                 saved = False
                 warning = f"{warning} Session folder check failed ({exc}).".strip()
             if is_static and not saved:
+                values = {}
                 warning = (
                     f"No saved static01 device file (.x1d) was found in {active['folder']}. "
                     "Check the active Nexus session and the Device Data setting."
@@ -1291,17 +1341,18 @@ def launcher_server(port, no_browser):
     try:
         connection.request("GET", "/api/status")
         response = connection.getresponse()
-        if (response.status == 200
-                and json.loads(response.read(65536)).get("plateLock") == PLATE_MAPPING_ALGORITHM):
+        status = json.loads(response.read(65536)) if response.status == 200 else {}
+        if status.get("plateLock") == PLATE_MAPPING_ALGORITHM and status.get("firstStaticSupported"):
             open_edge(f"http://127.0.0.1:{port}/")
             return None
     except (OSError, HTTPException, ValueError, AttributeError):
         pass
     finally:
         connection.close()
-    if port == 8765:
-        print("Port 8765 is busy. Opening the calibrated app on 8767.", flush=True)
-        return launcher_server(8767, no_browser)
+    if port in (8765, 8767):
+        next_port = 8767 if port == 8765 else 8768
+        print(f"Port {port} is busy. Checking the app on {next_port}.", flush=True)
+        return launcher_server(next_port, no_browser)
     raise OSError(f"Port {port} is busy. Check the running app version before launching again.")
 
 

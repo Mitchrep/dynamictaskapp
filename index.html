@@ -194,7 +194,7 @@
       <h2>Nexus setup</h2>
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
-      <p class="muted"><strong>Locked plate mapping</strong> · DataStream channels 1–4 feed FP3, FP2, FP1 and FP4 respectively. The app checks the live device order and the latest .system file in the selected session. A mismatch blocks new trials. Restore the calibrated Nexus setup and verify each plate under load.</p>
+      <p class="muted"><strong>Force plate mapping</strong> · In a new Nexus session, record static01 first. The app checks the live channels before capture and verifies the saved .system file before using body mass. DataStream channels 1–4 map to FP3, FP2, FP1 and FP4.</p>
       <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks compare FP3 and FP4.</p>
       <p class="muted"><strong>Live forces</strong> show ground reaction force on the athlete. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
@@ -475,7 +475,7 @@
     const streamError = mappingError ? forceStream.mappingError : forceStream.error;
     $("force-monitor").classList.toggle("mapping-error", mappingError);
     $("force-status").textContent = !live ? "Simulation" : forceStream.state === "streaming"
-      ? "Streaming · " + (forceStream.forceRate ? Math.round(forceStream.forceRate).toLocaleString() + " Hz" : "live") + " · Plate map locked"
+      ? "Streaming · " + (forceStream.forceRate ? Math.round(forceStream.forceRate).toLocaleString() + " Hz" : "live") + (forceStream.firstStatic ? " · Live channels verified · Ready for static01" : " · Plate map locked")
       : forceStream.state === "mapping-error" ? "Plate mapping error · Trial starts blocked"
       : forceStream.state === "no-force-data"
         ? "Nexus frames " + (forceStream.frameRate ? Math.round(forceStream.frameRate) + " Hz" : "live") +
@@ -593,7 +593,9 @@
       $("metrics").innerHTML = Number.isFinite(mass)
         ? '<article class="metric"><h3>Body mass · FP3 + FP4</h3><div class="measure"><b>' +
           mass.toFixed(1) + '</b><span>kg</span></div></article>' : "";
-      let note = "Use Static trial to record static01.";
+      let note = forceStream.firstStatic
+        ? "New Nexus session. Select Static trial to record static01. The app checks the saved plate setup after you stop."
+        : "Use Static trial to record static01.";
       if (staticActive) note = "Stand still with one foot on FP3 and one on FP4 for at least 1 second before using Stop static trial.";
       else if (staticId && Number.isFinite(mass)) {
         note = !live ? "Simulated static01 saved." : staticOptical
@@ -725,9 +727,9 @@
         write("config", config);
       }
       forceStream = status.stream || {state: "connecting", plates: []};
-      if (status.plateLock !== "lab-locked-v4") {
+      if (status.plateLock !== "lab-locked-v4" || !status.firstStaticSupported) {
         forceStream = {state: "mapping-error", mappingReady: false, plates: [],
-          mappingError: "This window uses an older server. Open Launch-Nexus for the locked plate mapping."};
+          mappingError: "This window uses an older server. Double-click Launch-Nexus and use the new Edge window."};
       }
       connected = forceStream.state === "streaming" && forceStream.plates?.length > 0;
       staticId = status.staticId || null;

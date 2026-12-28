@@ -179,6 +179,21 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(result["uncertainty"], {"status": "timing_unclear"})
 
 
+def write_lab_setup(folder):
+    root = ET.Element("System")
+    mapping = LAB_SYSTEM_PLATES
+    positions = {1: (-0.3, 2.252), 2: (-0.3, 1.351),
+                 3: (-0.3, 0.45), 4: (0.3, 0.45)}
+    for device_id, plate in mapping.items():
+        item = ET.SubElement(root, "ParamList")
+        for name, value in (("UserID", plate - 1), ("DeviceID", device_id),
+                            ("DeviceCategory", "Force Plate"),
+                            ("StandardPosition_X", positions[plate][0]),
+                            ("StandardPosition_Y", positions[plate][1])):
+            ET.SubElement(item, "Param", name=name, value=str(value))
+    ET.ElementTree(root).write(Path(folder) / "static01.system")
+
+
 class CaptureTests(unittest.TestCase):
     @patch("nexus_app.socket.socket")
     def test_udp_packet_uses_trial_name_and_unique_id(self, factory):
@@ -205,6 +220,40 @@ class CaptureTests(unittest.TestCase):
     @patch("nexus_app.ForceStream")
     @patch("nexus_app.local_udp_listener_addresses", return_value=["127.0.0.1"])
     @patch("nexus_app.send_trigger")
+    def test_new_session_static_checks_metadata_after_stop(self, trigger, _listeners, stream_factory):
+        for outcome in ("valid", "missing", "mismatch"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                (folder / f"{folder.name}.Session.enf").write_bytes(b"[Node Information]\nTYPE=SESSION\n")
+                session = NexusSession()
+                stream = stream_factory.return_value
+                stream.begin_capture.return_value = 2000
+                stream.end_capture.return_value = ({3: [(0, 0, 30 * G)] * 2000, 4: [(0, 0, 40 * G)] * 2000}, 2000, "")
+                config = {"folder": str(folder)}
+                result = session.start({"task": "static01", "config": config})
+                self.assertEqual(result["trial"], "static01")
+                stream.wait_ready.assert_called_with({3, 4})
+                self.assertEqual(trigger.call_args.args[:2], ("Start", "static01"))
+                (folder / "static01.x1d").write_bytes(b"test")
+                if outcome == "valid":
+                    write_lab_setup(folder)
+                elif outcome == "mismatch":
+                    (folder / "static01.system").write_text("<System/>")
+                with patch("nexus_app.find_capture", return_value=outcome != "missing") as check:
+                    result = session.stop()
+                self.assertIn(".system", check.call_args.kwargs["extensions"])
+                self.assertTrue(result["saved"])
+                if outcome == "valid":
+                    self.assertAlmostEqual(result["values"]["mass"], 70)
+                else:
+                    self.assertEqual(result["values"], {})
+                    self.assertIn("withheld", result["warning"])
+                    with self.assertRaises(FeedbackError):
+                        session.start({"task": "static01", "retry": True, "config": config})
+
+    @patch("nexus_app.ForceStream")
+    @patch("nexus_app.local_udp_listener_addresses", return_value=["127.0.0.1"])
+    @patch("nexus_app.send_trigger")
     def test_static_save_unlocks_only_the_current_session(self, trigger, _listeners, stream_factory):
         session = NexusSession()
         stream = stream_factory.return_value
@@ -212,18 +261,7 @@ class CaptureTests(unittest.TestCase):
         stream.begin_capture.return_value = hz
         stream.end_capture.return_value = ({3: [(0, 0, 30 * G)] * hz, 4: [(0, 0, 40 * G)] * hz}, hz, "")
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
-            root = ET.Element("System")
-            mapping = LAB_SYSTEM_PLATES
-            positions = {1: (-0.3, 2.252), 2: (-0.3, 1.351),
-                         3: (-0.3, 0.45), 4: (0.3, 0.45)}
-            for device_id, plate in mapping.items():
-                item = ET.SubElement(root, "ParamList")
-                for name, value in (("UserID", plate - 1), ("DeviceID", device_id),
-                                    ("DeviceCategory", "Force Plate"),
-                                    ("StandardPosition_X", positions[plate][0]),
-                                    ("StandardPosition_Y", positions[plate][1])):
-                    ET.SubElement(item, "Param", name=name, value=str(value))
-            ET.ElementTree(root).write(Path(folder) / "static01.system")
+            write_lab_setup(folder)
             device_to_plate, _ = nexus_force_plate_metadata(folder)
             mapping_version = nexus_plate_mapping_version(device_to_plate)
             config = {"folder": folder}

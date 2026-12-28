@@ -36,6 +36,7 @@ OPTICAL_CAPTURE = (".x2d",)
 DEVICE_CAPTURE = (".x1d",)
 TRIAL_EXTENSIONS = {*OPTICAL_CAPTURE, *DEVICE_CAPTURE, ".xcp", ".enf", ".c3d", ".trial"}
 MAX_FORCE_SECONDS = 120
+CUT_CAPTURE_POSTROLL = 0.75
 DEFAULT_DATASTREAM_HOST = "localhost:801"
 DATASTREAM_SUCCESS = 2
 DATASTREAM_NO_FRAME = 10
@@ -894,7 +895,12 @@ class ForceStream:
             }
             return hz
 
-    def end_capture(self):
+    def end_capture(self, post_roll=0.0):
+        # Leave the collector attached briefly after the Nexus stop trigger. The
+        # Vicon DataStream pull loop can still be processing the final frames,
+        # including the cut's toe-off, when the operator presses Stop.
+        if post_roll:
+            time.sleep(max(0.0, min(float(post_roll), 2.0)))
         with self.changed:
             capture = self.capture
             self.capture = None
@@ -1367,7 +1373,9 @@ class NexusSession:
             hz = None
             if active["force_capture"]:
                 try:
-                    samples, hz, capture_error = self.force_stream.end_capture()
+                    samples, hz, capture_error = self.force_stream.end_capture(
+                        CUT_CAPTURE_POSTROLL if task in COD_TASKS else 0.0
+                    )
                     if capture_error:
                         raise FeedbackError(capture_error)
                     if not is_static and not lab_plate_metadata(active["folder"])[0]:

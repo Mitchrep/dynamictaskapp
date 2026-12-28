@@ -194,7 +194,7 @@
       <h2>Nexus setup</h2>
       <p class="muted">Select <strong>MitchR_lab</strong> or <strong>Romano_Treadmill</strong> in Nexus. The app follows the active Nexus System and discovers its force plates continuously. Nexus saves each triggered trial in the participant or pilot session currently open there. Choose that same folder below so the app can detect each saved trial. Set network capture to Receive, then click Arm and enable Lock.</p>
       <p class="muted">For static01, select the <strong>Dynamic Tasks All Data</strong> trial type in Nexus or enable <strong>Optical Camera Data</strong>, <strong>Video Camera Data</strong> and <strong>Device Data</strong> in Capture Tools. This captures raw markers, video, EMG and force plates through the active Nexus System.</p>
-      <p class="muted"><strong>Force plate mapping</strong> · In a new Nexus session, record static01 first. The app checks the live channels before capture and verifies the saved .system file before using body mass. DataStream channels 1–4 map to FP3, FP2, FP1 and FP4.</p>
+      <p class="muted"><strong>Force plate mapping</strong> · In a new Nexus session, record static01 first. The app checks the live channels before capture and verifies plate serials and positions in the saved .system file before using body mass. DataStream channels 1–4 map to FP3, FP2, FP1 and FP4.</p>
       <p class="muted"><strong>Force plates:</strong> Forward hop and 90° jump cut detect the starting plate from the first 0.4 s of quiet standing. Forward hop detects the landing plate from the largest positive vertical impulse after flight and uses Nexus plate positions for direction. Cutting tasks compare FP3 and FP4.</p>
       <p class="muted"><strong>Live forces</strong> show ground reaction force on the athlete. If the UDP address is 127.0.0.1, the app sends each trigger to all local interfaces bound by Nexus on the selected receive port.</p>
       <div class="form-grid">
@@ -472,7 +472,10 @@
       : (active ? "Simulating capture" : "Simulation");
     $("capture-status").dataset.running = String(Boolean(active));
     $("force-monitor").hidden = !live;
-    const streamError = mappingError ? forceStream.mappingError : forceStream.error;
+    const reviewing = staticId && !active && !connected && ["waiting", "error"].includes(forceStream.state);
+    const streamError = mappingError ? forceStream.mappingError
+      : reviewing ? "If you are reviewing the saved trial, select Go Live in Nexus to start the next one."
+      : forceStream.error;
     $("force-monitor").classList.toggle("mapping-error", mappingError);
     $("force-status").textContent = !live ? "Simulation" : forceStream.state === "streaming"
       ? "Streaming · " + (forceStream.forceRate ? Math.round(forceStream.forceRate).toLocaleString() + " Hz" : "live") + (forceStream.firstStatic ? " · Live channels verified · Ready for static01" : " · Plate map locked")
@@ -480,6 +483,8 @@
       : forceStream.state === "no-force-data"
         ? "Nexus frames " + (forceStream.frameRate ? Math.round(forceStream.frameRate) + " Hz" : "live") +
           " · " + forceStream.plateCount + " force plates listed · no force samples"
+      : reviewing
+        ? "Static saved · Select Go Live in Nexus to resume streaming"
       : forceStream.state === "error" ? streamError || "DataStream connection unavailable"
       : forceStream.state === "waiting" ? "Connected · waiting for live Nexus frames"
       : "Connecting to " + (forceStream.host || config.host);
@@ -596,15 +601,22 @@
       let note = forceStream.firstStatic
         ? "New Nexus session. Select Static trial to record static01. The app checks the saved plate setup after you stop."
         : "Use Static trial to record static01.";
-      if (staticActive) note = "Stand still with one foot on FP3 and one on FP4 for at least 1 second before using Stop static trial.";
+      if (staticActive) note = "Stand still with one foot on FP3 and one on FP4 for at least 1 second. The app uses the quietest second of the recording.";
       else if (staticId && Number.isFinite(mass)) {
         note = !live ? "Simulated static01 saved." : staticOptical
           ? "Nexus saved static01 with optical marker and device data. The combined FP3 and FP4 mass was filled into Nexus setup from 1 second of quiet standing."
           : "Nexus saved the device file for static01. Check the optical marker file in Nexus. The combined FP3 and FP4 mass was filled into Nexus setup from 1 second of quiet standing.";
+        if (measurement?.recovered && Number.isFinite(measurement.startSeconds)) {
+          note = "Recovered from " + (measurement.trial || "static01") + " in Nexus. FP3 + FP4 were stable from " +
+            measurement.startSeconds.toFixed(1) + " to " + (measurement.startSeconds + 1).toFixed(1) +
+            " s." + (connected ? "" : " Select Go Live in Nexus before starting tasks.");
+        }
       } else if (staticId) {
-        note = forceStream.mappingReady === false
-          ? "Nexus force plates are not mapped to FP1–FP4 for this session. Check the selected Nexus session folder and its .system metadata in Nexus setup, then repeat the static trial."
-          : "static01 is saved, but no body mass verified from 1 second of quiet standing on mapped FP3 + FP4 is available. Use Repeat static trial; Nexus keeps the repeat as static01_retryNN.";
+        note = forceStream.state === "mapping-error"
+          ? forceStream.mappingError
+          : !connected && live
+          ? "Open the saved static in Nexus and save Nexus setup to recover mass. Select Go Live to repeat the static if needed."
+          : "static01 is saved, but no body mass verified from 1 second of quiet standing on FP3 + FP4 is available. Use Repeat static trial; Nexus keeps the repeat as static01_retryNN.";
       }
       $("feedback-note").textContent = [note, verified && measurement.warning].filter(Boolean).join(" ");
       return;
@@ -701,7 +713,8 @@
     const massWindowSeconds = result.values?.massWindowSeconds;
     const mass = Number.isFinite(result.values?.mass) && massWindowSeconds >= 1 ? result.values.mass : null;
     state.staticMeasurement = {plates: 34, fileId: staticId, folder, mappingVersion, mass,
-      quietSeconds: mass === null ? null : massWindowSeconds, warning: result.warning};
+      quietSeconds: mass === null ? null : massWindowSeconds, warning: result.warning,
+      recovered: Boolean(result.recovered), trial: result.trial, startSeconds: result.values?.massWindowStart};
     if (mass !== null) {
       config = {...config, massMappingVersion: mappingVersion, massStaticId: staticId};
       applyStaticMass(mass);
@@ -715,11 +728,13 @@
     try {
       if (configure) {
         const configured = await api("configure", {host: config.host, folder: config.folder});
-        if (!config.folder && configured.folder) {
+        if (version !== actionVersion) return;
+        if (configured.folder && config.folder !== configured.folder) {
           config = {...config, folder: configured.folder};
           write("config", config);
         }
       }
+      if (version !== actionVersion) return;
       const status = await api("status", {folder: config.folder});
       if (version !== actionVersion) return;
       if (!config.folder && status.sessionFolder) {
@@ -727,17 +742,22 @@
         write("config", config);
       }
       forceStream = status.stream || {state: "connecting", plates: []};
-      if (status.plateLock !== "lab-locked-v4" || !status.firstStaticSupported) {
+      if (status.plateLock !== "lab-serial-v5" || !status.firstStaticSupported) {
         forceStream = {state: "mapping-error", mappingReady: false, plates: [],
           mappingError: "This window uses an older server. Double-click Launch-Nexus and use the new Edge window."};
       }
       connected = forceStream.state === "streaming" && forceStream.plates?.length > 0;
       staticId = status.staticId || null;
       staticOptical = status.staticOptical;
-      rememberStatic(status.last);
+      if (status.recoveredStatic && status.sessionFolder === config.folder &&
+          status.recoveredStatic.staticId === staticId && !hasVerifiedStaticMass()) {
+        rememberStatic(status.recoveredStatic);
+        if (hasVerifiedStaticMass() && !status.active && !Object.keys(state.results).length) showingStatic = true;
+      }
+      if (config.folder === status.sessionFolder) rememberStatic(status.last);
       reconcileStaticMass();
       fillStaticMass();
-      record(status.last, false);
+      if (config.folder === status.sessionFolder) record(status.last, false);
       const previousActive = active;
       active = status.active;
       if (active && active !== previousActive) {
@@ -909,7 +929,7 @@
       const result = await api("configure", {
         host: nextConfig.host, folder: nextConfig.folder, clearFolder: !nextConfig.folder
       });
-      config = nextConfig;
+      config = {...nextConfig, folder: result.folder ?? nextConfig.folder};
       staticId = result.staticId || null;
       staticOptical = result.staticOptical;
       forceStream = result.stream || forceStream;
@@ -1009,21 +1029,38 @@
   $("session-confirm").addEventListener("close", () => {
     if ($("session-confirm").returnValue === "new") reset();
   });
-  function reset() {
+  async function reset() {
+    if (busy || active) return;
     actionVersion++;
+    if (live) {
+      busy = true;
+      render();
+      try {
+        const result = await api("configure", {host: config.host, folder: "", clearFolder: true});
+        if (result.folder) throw new Error("The previous session is still selected. Check Nexus setup.");
+        forceStream = result.stream || {state: "connecting", plates: []};
+        connected = false;
+      } catch (error) {
+        message(error.message, true);
+        return;
+      } finally {
+        busy = false;
+        render();
+      }
+    }
     const ignored = state.lastId || state.ignored;
     state = newSession();
     state.ignored = ignored;
     staticId = null;
     staticOptical = false;
     clearStaticMass();
-    showingStatic = false;
+    showingStatic = live;
     persist();
     message(live ? "Select the new participant session folder in Nexus setup." : "");
     if (live) {
       config = {...config, folder: "", mass: "", massMappingVersion: "", massStaticId: ""};
       write("config", config);
-      api("configure", {host: config.host, folder: "", clearFolder: true}).catch(() => {});
+      openSettings();
     }
     render();
   }

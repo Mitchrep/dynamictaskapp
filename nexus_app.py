@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
-from metrics import COD_TASKS, CUT_TASKS, STATIC_MASS_WINDOW, FeedbackError, feedback, static_body_mass
+from metrics import COD_TASKS, CUT_TASKS, STATIC_MASS_WINDOW, FeedbackError, feedback, static_measurement
 
 ROOT = Path(__file__).resolve().parent
 TASKS = {"sldj", "fwdhop"} | CUT_TASKS
@@ -44,7 +44,9 @@ DATASTREAM_FRAME_TIMEOUT = 2.0
 DATASTREAM_FORCE_PLATE_TYPE = 1
 # Physical loads on all four plates established the ordered SDK channels.
 # The saved system IDs describe geometry and differ from the live SDK IDs.
-PLATE_MAPPING_ALGORITHM = "lab-locked-v4"
+PLATE_MAPPING_ALGORITHM = "lab-serial-v5"
+# Nexus assigns DeviceID per session. Serial numbers identify physical platforms.
+LAB_SERIALS = {1: "9551M.1", 2: "9136M.1", 3: "7386M.1", 4: "7387M.1"}
 LAB_SYSTEM_PLATES = {25: 4, 26: 3, 27: 1, 28: 2}
 LAB_POSITIONS = {1: (-0.3, 2.252), 2: (-0.3, 1.351), 3: (-0.3, 0.45), 4: (0.3, 0.45)}
 LAB_STREAM_NAMES = tuple(f"Unnamed Device {device}" for device in (26, 27, 28, 29))
@@ -54,21 +56,27 @@ TRIGGER_SOURCE_PORT = 31
 
 
 def nexus_force_plate_metadata(folder):
-    """Read current Nexus plate labels, DeviceIDs and global positions from saved system metadata."""
+    devices, positions, _ = _system_details(folder)
+    return devices, positions
+
+
+def _system_details(folder, trial=None):
+    """Read session IDs, physical serials and plate geometry from the trial or newest system."""
     # Never fall back to older labels if the newest file is incomplete.
     try:
-        latest = max(Path(folder).glob("*.system"), key=lambda path: path.stat().st_mtime_ns)
+        latest = (Path(folder) / f"{trial}.system" if trial else
+                  max(Path(folder).glob("*.system"), key=lambda path: path.stat().st_mtime_ns))
         info = latest.stat()
         return _read_system_plates(latest, info.st_mtime_ns, info.st_size)
     except (ValueError, OSError, ET.ParseError):
-        return {}, {}
+        return {}, {}, {}
 
 
 @lru_cache(maxsize=4)
 def _read_system_plates(path, modified_ns, size):
     """Cache by file revision so live status checks avoid repeated XML parsing."""
     root = ET.parse(path).getroot()
-    device_to_plate, positions = {}, {}
+    device_to_plate, positions, serials = {}, {}, {}
     for item in root.iter("ParamList"):
         params = {child.attrib.get("name"): child.attrib.get("value")
                   for child in item if child.tag == "Param"}
@@ -80,25 +88,29 @@ def _read_system_plates(path, modified_ns, size):
             position = (float(params["StandardPosition_X"]),
                         float(params["StandardPosition_Y"]))
         except (KeyError, TypeError, ValueError):
-            return {}, {}
+            return {}, {}, {}
         if plate in positions or device_id in device_to_plate:
-            return {}, {}
+            return {}, {}, {}
         device_to_plate[device_id] = plate
         positions[plate] = position
+        serials[plate] = (params.get("PlatformSerial") or "").strip()
     if set(positions) != {1, 2, 3, 4}:
+        return {}, {}, {}
+    return device_to_plate, positions, serials
+
+
+def lab_plate_metadata(folder, trial=None):
+    """Normalize session-local IDs only after verifying each plate's identity and geometry."""
+    if not folder:
         return {}, {}
-    return device_to_plate, positions
-
-
-def lab_plate_metadata(folder):
-    devices, positions = nexus_force_plate_metadata(folder) if folder else ({}, {})
-    if devices != LAB_SYSTEM_PLATES or any(
+    devices, positions, serials = _system_details(folder, trial)
+    if not devices or serials != LAB_SERIALS or any(
         not math.isclose(actual, expected, abs_tol=1e-6)
         for plate, xy in LAB_POSITIONS.items()
         for actual, expected in zip(positions[plate], xy)
     ):
         return {}, {}
-    return devices, positions
+    return LAB_SYSTEM_PLATES, positions
 
 
 def new_nexus_session(folder):
@@ -129,7 +141,7 @@ def capture_plate_metadata(folder, *, first_static=False):
 def nexus_plate_mapping_version(device_to_plate):
     if device_to_plate != LAB_SYSTEM_PLATES:
         return ""
-    encoded = json.dumps([sorted(device_to_plate.items()), LAB_STREAM_NAMES, LAB_STREAM_ORDER])
+    encoded = json.dumps([sorted(LAB_SERIALS.items()), sorted(LAB_POSITIONS.items()), LAB_STREAM_NAMES, LAB_STREAM_ORDER])
     digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()[:16]
     return f"{PLATE_MAPPING_ALGORITHM}:{digest}"
 
@@ -145,7 +157,7 @@ def map_datastream_plate_names(device_names, device_to_plate):
     if device_to_plate != LAB_SYSTEM_PLATES:
         return None, "", (
             "Choose the active session in Nexus setup. Its latest .system file must match "
-            "the calibrated plate IDs and positions."
+            "the calibrated plate serials and positions."
         )
     return LAB_STREAM_ORDER, "Lab load calibration", ""
 
@@ -814,7 +826,7 @@ class ForceStream:
         if folder and not saved:
             with self.lock:
                 if folder == self.folder:
-                    error = "Session system file missing or changed. Check the plate IDs and positions in Nexus setup."
+                    error = "Session system file missing or changed. Check the plate serials and positions in Nexus setup."
                     if self.capture:
                         self.capture["error"] = error
                     return dict(self._status_locked(), state="mapping-error", mappingReady=False,
@@ -1026,11 +1038,43 @@ def force_options(task, config):
     return options
 
 
+def recover_open_static(folder, static):
+    """Recover an existing static only from the matching trial open in Nexus."""
+    trial = static.get("staticTrialName")
+    if not trial or not lab_plate_metadata(folder, trial)[0] or not lab_plate_metadata(folder)[0]:
+        return None
+    root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Vicon"
+    python = root / "Nexus2.20" / "Python" / "python.exe"
+    if not python.is_file():
+        return None
+    try:
+        result = subprocess.run(
+            [str(python), "-B", str(ROOT / "read_nexus_static.py"), str(folder), trial,
+             json.dumps(LAB_POSITIONS)],
+            capture_output=True, text=True, timeout=8, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        measurement = json.loads(result.stdout.strip().splitlines()[-1])
+        if (not measurement or not 15 <= measurement["mass"] <= 300
+                or not 200 <= measurement["hz"] <= 10000 or not 0 <= measurement["massWindowStart"] <= 120
+                or static_file_status(folder) != static or not lab_plate_metadata(folder, trial)[0]
+                or not lab_plate_metadata(folder)[0]):
+            return None
+    except (OSError, subprocess.SubprocessError, TypeError, KeyError, ValueError, IndexError):
+        return None
+    return dict(trial=trial, repTrial=STATIC_TRIAL, saved=True, id=uuid4().hex,
+                mappingVersion=nexus_plate_mapping_version(LAB_SYSTEM_PLATES),
+                values=dict(mass=measurement["mass"], massWindowSeconds=STATIC_MASS_WINDOW,
+                            massWindowStart=measurement["massWindowStart"]),
+                hz=measurement["hz"], recovered=True, warning="", **static)
+
+
 class NexusSession:
     def __init__(self):
         self.lock = Lock()
         self.active = None
         self.last_result = None
+        self.recovered_static = None
         self.force_stream = ForceStream()
         self.session_path = ""
 
@@ -1044,7 +1088,9 @@ class NexusSession:
                     static = static_file_status(nexus_session_folder(session_path))
                 except (ValueError, OSError):
                     pass
-            return {"firstStaticSupported": True, "plateLock": PLATE_MAPPING_ALGORITHM, "active": active["trial"] if active else None,
+            return {"firstStaticSupported": True, "plateLock": PLATE_MAPPING_ALGORITHM,
+                    "active": active["trial"] if active else None,
+                    "recoveredStatic": self.recovered_static if session_path == self.session_path else None,
                     "activeRepTrial": active["repTrial"] if active else None,
                     "last": self.last_result,
                     "stream": self.force_stream.status(), "sessionFolder": self.session_path, **static}
@@ -1065,7 +1111,17 @@ class NexusSession:
                 folder = nexus_session_folder(self.session_path) if self.session_path else None
             static = static_file_status(folder) if folder else {}
             stream = self.force_stream.configure(data.get("host"), folder)
+            if str(folder or "") != self.session_path:
+                self.last_result = None
+                self.recovered_static = None
             self.session_path = str(folder) if folder else ""
+            prior = self.last_result or {}
+            current_mass = prior.get("staticId") == static.get("staticId") and prior.get("values", {}).get("mass")
+            if (folder and static.get("staticId") and not current_mass
+                    and (self.recovered_static or {}).get("staticId") != static["staticId"]):
+                self.recovered_static = recover_open_static(folder, static)
+                if self.recovered_static and prior.get("staticId") == static["staticId"]:
+                    self.last_result = None
             return {"stream": stream, "folder": self.session_path, **static}
 
     def start(self, data):
@@ -1113,9 +1169,11 @@ class NexusSession:
             if not mapping_version:
                 raise FeedbackError(
                     "Nexus force-plate mapping is missing or differs from the lab calibration. "
-                    "Check the selected session’s latest .system file, device IDs and plate positions."
+                    "Check the selected session’s latest .system file, platform serials and plate positions."
                 )
             if not is_static:
+                if not lab_plate_metadata(folder, static["staticTrialName"])[0]:
+                    raise FeedbackError("The saved static trial has a different force plate setup. Verify it in Nexus.")
                 if (config.get("massMappingVersion") != mapping_version
                         or config.get("massStaticId") != static["staticId"]):
                     raise ValueError(
@@ -1189,10 +1247,10 @@ class NexusSession:
                     samples, hz, capture_error = self.force_stream.end_capture()
                     if capture_error:
                         raise FeedbackError(capture_error)
-                    if not active["firstStatic"] and not lab_plate_metadata(active["folder"])[0]:
+                    if not is_static and not lab_plate_metadata(active["folder"])[0]:
                         raise FeedbackError("The Nexus system file changed during capture. Verify the mapping and retry.")
                     if is_static:
-                        values["mass"] = static_body_mass(samples[3], samples[4], hz)
+                        values["mass"], values["massWindowStart"] = static_measurement(samples[3], samples[4], hz)
                         values["massWindowSeconds"] = STATIC_MASS_WINDOW
                     else:
                         values = feedback(task, samples, hz, active["options"])
@@ -1201,16 +1259,17 @@ class NexusSession:
             static = {}
             try:
                 extensions = DEVICE_CAPTURE if is_static else OPTICAL_CAPTURE
-                if active["firstStatic"]:
+                if is_static:
                     extensions = (*DEVICE_CAPTURE, ".system")
                 saved = find_capture(active["folder"], trial, extensions=extensions)
                 if is_static:
                     static = static_file_status(active["folder"])
-                    if active["firstStatic"] and (not saved or not lab_plate_metadata(active["folder"])[0]):
+                    if (not saved or not lab_plate_metadata(active["folder"], trial)[0]
+                            or not lab_plate_metadata(active["folder"])[0]):
                         values = {}
                         warning = (
-                            "Body mass withheld. Check static01.system in the selected session against the "
-                            "calibrated device IDs and plate positions, then repeat the static trial."
+                            f"Body mass withheld. Check {trial}.system for the calibrated plate serials "
+                            "and positions in Nexus setup."
                         )
                     saved = bool(static.get("staticId") and
                                  static.get("staticTrialName", "").lower() == trial.lower())
@@ -1228,6 +1287,8 @@ class NexusSession:
                     f"No matching .x2d capture was found in {active['folder']}. Confirm this is the exact "
                     "participant or pilot session folder open in Nexus, and that Optical Camera Data is selected."
                 )
+            if is_static:
+                self.recovered_static = None
             self.last_result = dict(trial=trial, repTrial=active["repTrial"],
                                     retryAttempt=active["retryAttempt"],
                                     values=values, warning=warning, saved=saved,
@@ -1349,8 +1410,8 @@ def launcher_server(port, no_browser):
         pass
     finally:
         connection.close()
-    if port in (8765, 8767):
-        next_port = 8767 if port == 8765 else 8768
+    if port in (8765, 8767, 8768):
+        next_port = 8767 if port == 8765 else port + 1
         print(f"Port {port} is busy. Checking the app on {next_port}.", flush=True)
         return launcher_server(next_port, no_browser)
     raise OSError(f"Port {port} is busy. Check the running app version before launching again.")

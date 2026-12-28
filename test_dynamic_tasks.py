@@ -11,6 +11,9 @@ from nexus_app import (
     ForceStream,
     ViconNativeClient,
     LAB_SYSTEM_PLATES,
+    LAB_SERIALS,
+    LAB_POSITIONS,
+    recover_open_static,
     lab_plate_metadata,
     launcher_server,
     force_options,
@@ -86,6 +89,11 @@ class MetricsTests(unittest.TestCase):
         one_second = self.trace((1.0, (0, 0, 30 * G)))
         one_second_other = self.trace((1.0, (0, 0, 43 * G)))
         self.assertAlmostEqual(static_body_mass(one_second, one_second_other, self.hz), 73)
+        # Movement at Stop must not spoil the preceding full second.
+        moving = [(0, 0, 0)] * self.hz
+        self.assertAlmostEqual(static_body_mass(one_second + moving, one_second_other + moving, self.hz), 73)
+        with self.assertRaises(FeedbackError):
+            static_body_mass(one_second, moving, self.hz)
         with self.assertRaisesRegex(FeedbackError, "at least 1.0 s"):
             static_body_mass(self.trace((0.5, (0, 0, 30 * G))), self.trace((0.5, (0, 0, 43 * G))), self.hz)
         with self.assertRaises(FeedbackError):
@@ -187,7 +195,7 @@ def write_lab_setup(folder):
     for device_id, plate in mapping.items():
         item = ET.SubElement(root, "ParamList")
         for name, value in (("UserID", plate - 1), ("DeviceID", device_id),
-                            ("DeviceCategory", "Force Plate"),
+                            ("DeviceCategory", "Force Plate"), ("PlatformSerial", LAB_SERIALS[plate]),
                             ("StandardPosition_X", positions[plate][0]),
                             ("StandardPosition_Y", positions[plate][1])):
             ET.SubElement(item, "Param", name=name, value=str(value))
@@ -287,6 +295,7 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(static_retry["trial"], "static01_retry01")
             self.assertEqual(session.status(folder)["activeRepTrial"], "static01")
             Path(folder, "static01_retry01.x1d").write_bytes(b"Fresh quiet-standing device data")
+            Path(folder, "static01_retry01.system").write_bytes(Path(folder, "static01.system").read_bytes())
             static_retry_result = session.stop()
             self.assertTrue(static_retry_result["saved"])
             self.assertEqual(static_retry_result["repTrial"], "static01")
@@ -353,18 +362,8 @@ class CaptureTests(unittest.TestCase):
         stream.begin_capture.return_value = 2000
         stream.end_capture.return_value = ({}, 2000, "")
         with tempfile.TemporaryDirectory() as folder:
-            root = ET.Element("System")
+            write_lab_setup(folder)
             mapping = LAB_SYSTEM_PLATES
-            positions = {1: (-0.3, 2.252), 2: (-0.3, 1.351),
-                         3: (-0.3, 0.45), 4: (0.3, 0.45)}
-            for device_id, plate in mapping.items():
-                item = ET.SubElement(root, "ParamList")
-                for name, value in (("UserID", plate - 1), ("DeviceID", device_id),
-                                    ("DeviceCategory", "Force Plate"),
-                                    ("StandardPosition_X", positions[plate][0]),
-                                    ("StandardPosition_Y", positions[plate][1])):
-                    ET.SubElement(item, "Param", name=name, value=str(value))
-            ET.ElementTree(root).write(Path(folder) / "static01.system")
             Path(folder, "static01.x1d").write_bytes(b"Saved static device data")
             static = static_file_status(Path(folder))
             version = nexus_plate_mapping_version(mapping)
@@ -412,6 +411,48 @@ class CaptureTests(unittest.TestCase):
 
 
 class NexusMappingTests(unittest.TestCase):
+    def test_new_session_accepts_renumbered_hardware_and_blocks_serial_swap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            write_lab_setup(folder)
+            path = folder / "static01.system"
+            root = ET.parse(path).getroot()
+            devices = {1: 28, 2: 27, 3: 26, 4: 29}
+            for item in root:
+                params = {child.get("name"): child for child in item}
+                plate = int(params["UserID"].get("value")) + 1
+                params["DeviceID"].set("value", str(devices[plate]))
+            ET.ElementTree(root).write(path)
+            self.assertEqual(lab_plate_metadata(folder)[0], LAB_SYSTEM_PLATES)
+            self.assertEqual(lab_plate_metadata(folder, "static01")[0], LAB_SYSTEM_PLATES)
+            self.assertFalse(lab_plate_metadata(folder, "static01_retry01")[0])
+            for item in root:
+                params = {child.get("name"): child for child in item}
+                plate = int(params["UserID"].get("value")) + 1
+                if plate in (1, 2):
+                    params["PlatformSerial"].set("value", LAB_SERIALS[3 - plate])
+            ET.ElementTree(root).write(path)
+            self.assertFalse(lab_plate_metadata(folder)[0])
+            self.assertFalse(recover_open_static(folder, {"staticTrialName": "static01"}))
+
+    @patch("nexus_app.ForceStream")
+    @patch("nexus_app.recover_open_static")
+    def test_new_session_clears_previous_static_result_before_next_folder(self, recover, stream_factory):
+        session = NexusSession()
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            Path(first, "static01.x1d").write_bytes(b"sample")
+            recover.return_value = {"staticId": static_file_status(Path(first))["staticId"]}
+            session.configure({"folder": first})
+            self.assertTrue(session.status()["recoveredStatic"])
+            session.last_result = {"trial": "static01"}
+            session.configure({"clearFolder": True})
+            self.assertIsNone(session.status()["last"])
+            self.assertIsNone(session.status()["recoveredStatic"])
+            session.configure({"folder": second})
+            self.assertIsNone(session.status()["staticId"])
+            self.assertIsNone(session.status()["last"])
+            recover.assert_called_once()
+
     def test_startup_sync_keeps_selected_folder_until_explicit_clear(self):
         session = NexusSession()
         session.force_stream = Mock()
@@ -540,8 +581,7 @@ class NexusMappingTests(unittest.TestCase):
             for item in root:
                 params = {element.get("name"): element for element in item}
                 plate = int(params["UserID"].get("value")) + 1
-                device = next(key for key, value in LAB_SYSTEM_PLATES.items() if value == plate)
-                params["DeviceID"].set("value", str(device))
+                ET.SubElement(item, "Param", name="PlatformSerial", value=LAB_SERIALS[plate])
             ET.ElementTree(root).write(Path(folder) / "static01.system")
             self.assertEqual(lab_plate_metadata(folder)[0], LAB_SYSTEM_PLATES)
             params["StandardPosition_X"].set("value", "1.1234")

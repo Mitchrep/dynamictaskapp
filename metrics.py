@@ -70,18 +70,42 @@ def is_quiet_standing(vectors, baseline):
                for vector in vectors)
 
 
-def static_body_mass(fp3, fp4, hz):
-    """Estimate mass from the final 1.0 seconds of quiet FP3 and FP4 loading."""
+def static_measurement(fp3, fp4, hz):
+    """Return kg and the start time of a quiet, fully supported one-second window."""
+    if not 0 < hz < float("inf"):
+        raise FeedbackError("Check the sample rate of the static trial.")
     quiet = ceil(STATIC_MASS_WINDOW * hz)
     if len(fp3) != len(fp4) or len(fp3) < quiet:
         raise FeedbackError("Record at least 1.0 s of quiet standing on FP3 and FP4 to estimate body mass.")
-    window = [tuple(a + b for a, b in zip(left, right))
-              for left, right in zip(fp3[-quiet:], fp4[-quiet:])]
-    baseline = tuple(map(mean, zip(*window)))
-    mass = baseline[2] / G
-    if not 15 <= mass <= 300 or not is_quiet_standing(window, baseline):
-        raise FeedbackError("Body mass needs at least 1.0 s of quiet standing with one foot on each of FP3 and FP4 before Stop.")
-    return mass
+    # Check every 100 ms and include the final window. Participants can shift
+    # weight while the operator reaches for Stop.
+    last = len(fp3) - quiet
+    step = max(1, quiet // 10)
+    best = None
+    for offset in range(0, last + step, step):
+        start = min(offset, last)
+        end = start + quiet
+        left, right = fp3[start:end], fp4[start:end]
+        loads = [[sample[2] for sample in plate] for plate in (left, right)]
+        if any(min(axis) < 20 for axis in loads):
+            continue
+        # Check each foot to reject weight transfers that cancel in the sum.
+        spread = max(max(axis) - min(axis) for axis in loads)
+        if best is not None and spread >= best[0]:
+            continue
+        total = [tuple(a + b for a, b in zip(l, r)) for l, r in zip(left, right)]
+        baseline = tuple(sum(axis) / quiet for axis in zip(*total))
+        mass = baseline[2] / G
+        if (15 <= mass <= 300 and spread <= max(30.0, 0.06 * baseline[2])
+                and is_quiet_standing(total, baseline)):
+            best = spread, mass, start / hz
+    if best is None:
+        raise FeedbackError("Record 1 second of quiet standing with one foot on each of FP3 and FP4.")
+    return best[1], best[2]
+
+
+def static_body_mass(fp3, fp4, hz):
+    return static_measurement(fp3, fp4, hz)[0]
 
 
 def feedback(task, samples, hz, settings):

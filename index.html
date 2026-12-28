@@ -563,15 +563,16 @@
       ? unanticipatedAttemptCount() + " attempts · " + unanticipatedCapturedCount() + " / 4 right cuts"
       : done + " of 20 reps recorded";
     $("progress-bar").value = done;
-    $("static-requirement").hidden = staticView || (!live ? Boolean(staticId) : hasVerifiedStaticMass());
-    if (live && !staticView && !hasVerifiedStaticMass()) {
+    $("static-requirement").hidden = staticView || (!live ? Boolean(staticId)
+      : hasVerifiedStaticMass() || key !== "fwdhop");
+    if (live && !staticView && !hasVerifiedStaticMass() && key === "fwdhop") {
       $("static-requirement").textContent = staticId
         ? "Repeat static01 with one foot on FP3 and one on FP4. Tasks unlock after the 1 second quiet-standing body mass is verified against this Nexus mapping."
         : "Record and save static01 on FP3 + FP4 before starting the tasks.";
     }
     $("start").hidden = staticView;
     const repResult = state.results[trial];
-    $("start").disabled = locked || !staticId || (live && (!connected || !hasVerifiedStaticMass())) || Boolean(repResult) ||
+    $("start").disabled = locked || !staticId || (live && (!connected || (key === "fwdhop" && !hasVerifiedStaticMass()))) || Boolean(repResult) ||
       (key === "unanticipatedCODR" && state.unanticipatedFinished);
     const retryStaticAvailable = staticView && !staticActive && Boolean(staticId) && !hasVerifiedStaticMass();
     const retryRepAvailable = !staticView && Boolean(repResult) && !usableResult(key, repResult);
@@ -766,7 +767,17 @@
       if (config.folder === status.sessionFolder) rememberStatic(status.last);
       reconcileStaticMass();
       fillStaticMass();
-      if (config.folder === status.sessionFolder) record(status.last, false);
+      if (config.folder === status.sessionFolder) {
+        if (status.last?.recovered && status.last.saved) {
+          const repId = status.last.repTrial || status.last.trial;
+          const match = repId.match(/^(anticipatedCODR|unanticipatedCODR)_(\d{2,4})$/);
+          if (match) {
+            state.task = match[1];
+            state.rep = Number(match[2]);
+          }
+        }
+        record(status.last, false);
+      }
       const previousActive = active;
       active = status.active;
       if (active && active !== previousActive) {
@@ -791,16 +802,16 @@
   }
   async function start(isStatic = false, retry = false) {
     if (busy || active) return;
+    const [task, rep] = isStatic ? [staticTrial, null] : [state.task, state.rep];
     if (live && config.folder && forceStream.state === "mapping-error") {
       message(forceStream.mappingError, true);
       return;
     }
-    if (!isStatic && (!staticId || (live && !hasVerifiedStaticMass()))) return;
+    if (!isStatic && (!staticId || (live && task === "fwdhop" && !hasVerifiedStaticMass()))) return;
     if (live && !config.folder) {
       openSettings();
       return;
     }
-    const [task, rep] = isStatic ? [staticTrial, null] : [state.task, state.rep];
     showingStatic = isStatic;
     actionVersion++;
     busy = true;

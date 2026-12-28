@@ -1092,6 +1092,40 @@ def recover_open_static(folder, static):
                 hz=measurement["hz"], recovered=True, warning="", **static)
 
 
+def recover_open_cut(folder, config, static):
+    """Recover feedback only when the matching saved cut is open in Nexus."""
+    root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Vicon"
+    python = root / "Nexus2.20" / "Python" / "python.exe"
+    if not python.is_file():
+        return None
+    try:
+        options = force_options("anticipatedCODR", config)
+        result = subprocess.run(
+            [str(python), "-B", str(ROOT / "read_nexus_static.py"), str(folder), "--current",
+             json.dumps(LAB_POSITIONS), json.dumps(options)],
+            capture_output=True, text=True, timeout=8, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        recording = json.loads(result.stdout.strip().splitlines()[-1])
+        if not recording or not 200 <= recording["hz"] <= 10000:
+            return None
+        trial = recording["trial"]
+        match = re.fullmatch(r"(anticipatedCODR|unanticipatedCOD)_([0-9]{2,4})(?:_retry[0-9]+)?", trial)
+        files = (*DEVICE_CAPTURE, *OPTICAL_CAPTURE, ".system")
+        signature = capture_signature(folder, trial, files) if match else None
+        if (not signature or static_file_status(folder) != static
+                or not lab_plate_metadata(folder, trial)[0] or not lab_plate_metadata(folder)[0]):
+            return None
+        task = "unanticipatedCODR" if match.group(1) == "unanticipatedCOD" else match.group(1)
+        rep_trial = f"{task}_{match.group(2)}"
+        return dict(trial=trial, repTrial=rep_trial, retryAttempt=None,
+                    values=recording["values"], warning="", saved=True, hz=recording["hz"],
+                    id=uuid4().hex, mappingVersion=nexus_plate_mapping_version(LAB_SYSTEM_PLATES),
+                    triggerAddress="", cutDirection=None, recovered=True)
+    except (OSError, subprocess.SubprocessError, TypeError, KeyError, ValueError, IndexError):
+        return None
+
+
 class NexusSession:
     def __init__(self):
         self.lock = Lock()
@@ -1145,6 +1179,8 @@ class NexusSession:
                 self.recovered_static = recover_open_static(folder, static)
                 if self.recovered_static and prior.get("staticId") == static["staticId"]:
                     self.last_result = None
+            if folder and static.get("staticId") and not self.last_result:
+                self.last_result = recover_open_cut(folder, data, static)
             return {"stream": stream, "folder": self.session_path, **static}
 
     def review_cut(self, data):
@@ -1217,19 +1253,20 @@ class NexusSession:
             if not is_static:
                 if not lab_plate_metadata(folder, static["staticTrialName"])[0]:
                     raise FeedbackError("The saved static trial has a different force plate setup. Verify it in Nexus.")
-                if (config.get("massMappingVersion") != mapping_version
-                        or config.get("massStaticId") != static["staticId"]):
-                    raise ValueError(
-                        "The saved body mass does not match the current Nexus force-plate mapping and static file. "
-                        "Repeat static01 with one foot on FP3 and one on FP4, stand still for at least 1 second, "
-                        "then stop the static trial."
-                    )
-                try:
-                    mass = float(config.get("mass"))
-                except (TypeError, ValueError):
-                    mass = None
-                if mass is None or not 15 <= mass <= 300:
-                    raise ValueError("Repeat static01 to capture a valid combined FP3 + FP4 body mass before starting tasks.")
+                if task not in COD_TASKS:
+                    if (config.get("massMappingVersion") != mapping_version
+                            or config.get("massStaticId") != static["staticId"]):
+                        raise ValueError(
+                            "The saved body mass does not match the current Nexus force-plate mapping and static file. "
+                            "Repeat static01 with one foot on FP3 and one on FP4, stand still for at least 1 second, "
+                            "then stop the static trial."
+                        )
+                    try:
+                        mass = float(config.get("mass"))
+                    except (TypeError, ValueError):
+                        mass = None
+                    if mass is None or not 15 <= mass <= 300:
+                        raise ValueError("Repeat static01 to capture a valid combined FP3 + FP4 body mass before starting tasks.")
             address = str(ipaddress.IPv4Address(config.get("address") or "127.0.0.1"))
             port = int(config.get("port") or 30)
             if not 1 <= port <= 65535:

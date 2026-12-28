@@ -76,6 +76,16 @@ def read_cut(nexus, folder, trial, positions, settings):
 if __name__ == "__main__":
     from viconnexusapi import ViconNexus
 
-    args = ViconNexus.ViconNexus(), Path(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
-    result = read_cut(*args, json.loads(sys.argv[4])) if len(sys.argv) == 5 else read_mass(*args)
+    nexus = ViconNexus.ViconNexus()
+    folder = Path(sys.argv[1])
+    if sys.argv[2] == "--current":
+        current_folder, trial = nexus.GetTrialName()
+        result = None
+        if current_folder and Path(current_folder).resolve() == folder.resolve():
+            recording = read_cut(nexus, folder, trial, json.loads(sys.argv[3]), json.loads(sys.argv[4]))
+            if recording:
+                result = dict(trial=trial, **recording)
+    else:
+        args = nexus, folder, sys.argv[2], json.loads(sys.argv[3])
+        result = read_cut(*args, json.loads(sys.argv[4])) if len(sys.argv) == 5 else read_mass(*args)
     print(json.dumps(result, allow_nan=False))
